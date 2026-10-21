@@ -599,7 +599,7 @@ async def receive_webhook(request: Request) -> dict[str, Any]:
             lead = get_lead_by_id(leadgen_id, access_token)
             page_id = webhook_page_id or str(lead.get("page_id", ""))
             lead_data = normalize_lead(
-                {**lead, "form_id": webhook_form_id},
+                {**lead, "form_id": webhook_form_id or lead.get("form_id")},
                 page_id,
                 webhook_form_id,
             )

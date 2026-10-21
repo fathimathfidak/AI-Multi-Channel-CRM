@@ -80,6 +80,10 @@ def test_webhook_verification_and_lead_dispatch(monkeypatch):
     assert response.json() == {"received": True, "processed": 1}
     assert crm_saved[0]["leadgen_id"] == "lead-1"
     assert crm_saved[0]["page_id"] == "page-1"
+    assert crm_saved[0]["form_id"] == "form-1"
+    assert crm_saved[0]["name"] == "Test Person"
+    assert crm_saved[0]["email"] == "person@example.com"
+    assert crm_saved[0]["phone"] == "+15551234567"
     assert crm_saved[0]["enquiry"] == "Demo interest"
     assert crm_saved[0]["created_at"] == "2026-09-04T10:00:00+0000"
     assert crm_saved[0]["campaign_id"] == "campaign-1"
@@ -163,6 +167,59 @@ def test_webhook_missing_leadgen_id_is_acknowledged_without_insert(
     assert "missing leadgen_id" in caplog.text
 
 
+def test_webhook_rejects_malformed_request_bodies():
+    client = TestClient(module.app)
+
+    invalid_json = client.post(
+        "/webhook",
+        content='{"entry":',
+        headers={"Content-Type": "application/json"},
+    )
+    non_object = client.post("/webhook", json=[])
+
+    assert invalid_json.status_code == 400
+    assert invalid_json.json() == {"detail": "Invalid JSON payload"}
+    assert non_object.status_code == 400
+    assert non_object.json() == {"detail": "Invalid webhook payload"}
+
+
+def test_webhook_returns_error_when_meta_graph_fetch_fails(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("META_PAGE_ACCESS_TOKEN", "unused-token")
+    monkeypatch.setenv("META_TEST_DB_PASSWORD", "unused-password")
+    save_calls = []
+
+    def fail_meta_fetch(lead_id, token):
+        raise module.MetaLeadAPIError("Meta returned HTTP 500")
+
+    monkeypatch.setattr(module, "get_lead_by_id", fail_meta_fetch)
+    monkeypatch.setattr(
+        module,
+        "save_crm_lead_with_password",
+        lambda data, password: save_calls.append(data),
+    )
+
+    response = TestClient(module.app).post(
+        "/webhook",
+        json={
+            "entry": [
+                {
+                    "id": "page-1",
+                    "changes": [{"value": {"leadgen_id": "lead-graph-error"}}],
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": "Unable to retrieve or save Meta lead"
+    }
+    assert save_calls == []
+    assert "Meta lead webhook processing failed" in caplog.text
+
+
 def test_webhook_returns_error_when_crm_save_fails(monkeypatch, caplog):
     monkeypatch.setenv("META_PAGE_ACCESS_TOKEN", "unused-token")
     monkeypatch.setenv("META_TEST_DB_PASSWORD", "unused-password")
@@ -203,6 +260,7 @@ def test_crm_save_uses_meta_source_and_conflict_protection(monkeypatch):
         def __init__(self):
             self.query = ""
             self.values = None
+            self.queries = []
 
         def __enter__(self):
             return self
@@ -211,6 +269,7 @@ def test_crm_save_uses_meta_source_and_conflict_protection(monkeypatch):
             return False
 
         def execute(self, query, values):
+            self.queries.append((query, values))
             self.query = query
             self.values = values
 
@@ -253,4 +312,9 @@ def test_crm_save_uses_meta_source_and_conflict_protection(monkeypatch):
     assert (
         connection.cursor_instance.values["meta_leadgen_id"]
         == "lead-duplicate"
+    )
+    assert not any(
+        "INSERT INTO public.lead_assignments" in query
+        or "INSERT INTO public.notification_table" in query
+        for query, _values in connection.cursor_instance.queries
     )

@@ -104,6 +104,53 @@ def test_valid_admin_login_returns_token_and_safe_user(monkeypatch):
     assert "password" not in response.text
 
 
+@pytest.mark.parametrize("user_type_id", [2, 3])
+def test_staff_login_accepts_business_manager_and_sales_person(
+    monkeypatch, user_type_id
+):
+    staff_user = {**ADMIN, "user_type_id": user_type_id}
+    monkeypatch.setattr(main, "authenticate_user", lambda *_args: staff_user)
+    monkeypatch.setattr(main, "create_access_token",
+                        lambda _user: "staff-token")
+
+    response = TestClient(main.app).post(
+        "/auth/login",
+        json={
+            "email": staff_user["email"],
+            "password": "correct-password",
+            "login_type": "staff",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["access_token"] == "staff-token"
+    assert response.json()["user"]["user_type_id"] == user_type_id
+
+
+def test_staff_login_rejects_admin_with_staff_only_message(monkeypatch):
+    monkeypatch.setattr(main, "authenticate_user", lambda *_args: ADMIN)
+    monkeypatch.setattr(
+        main,
+        "create_access_token",
+        lambda _user: pytest.fail(
+            "A token must not be created for this login"),
+    )
+
+    response = TestClient(main.app).post(
+        "/auth/login",
+        json={
+            "email": ADMIN["email"],
+            "password": "correct-password",
+            "login_type": "staff",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "This login is for Sales Persons and Business Managers only."
+    )
+
+
 @pytest.mark.parametrize("password", ["wrong-password", ""])
 def test_invalid_password_is_rejected(monkeypatch, password):
     monkeypatch.setattr(main, "authenticate_user",

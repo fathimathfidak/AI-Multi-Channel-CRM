@@ -16,6 +16,7 @@ node_modules/
 .next/
 dist/
 build/
+uploads/products/
 
 # Local databases / backups
 *.db
@@ -27,3 +28,7 @@ build/
 Thumbs.db
 .vscode/
 .next-dev/
+
+*.tsbuildinfo
+output.txt
+*.bak

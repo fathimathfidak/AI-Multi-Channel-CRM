@@ -1,0 +1,197 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.4rem;
+}
+
+.header,
+.accountHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.header h1 {
+  margin: 0;
+  color: #25352e;
+  font-size: 1.8rem;
+}
+
+.intro,
+.accountHeader p {
+  margin: 0.45rem 0 0;
+  color: #718078;
+  line-height: 1.5;
+}
+
+.accountSection,
+.mediaSection,
+.emptyState {
+  padding: 1.25rem 0;
+  border-top: 1px solid #dfe7e1;
+}
+
+.accountHeader h2,
+.emptyState h2 {
+  margin: 0;
+  color: #25352e;
+  font-size: 1.15rem;
+}
+
+.emptyState p,
+.noMedia {
+  color: #718078;
+}
+
+.accountList,
+.mediaList {
+  display: flex;
+  flex-direction: column;
+  margin-top: 1rem;
+}
+
+.accountRow,
+.mediaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 0;
+  border-top: 1px solid #e8eeea;
+}
+
+.accountSelected {
+  background: #f7faf7;
+}
+
+.accountSelect {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.accountSelect > span:nth-child(2) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.accountSelect small {
+  color: #718078;
+}
+
+.accountGlyph {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  flex: 0 0 2.5rem;
+  place-items: center;
+  border-radius: 7px;
+  background: #e8f2ec;
+  color: #287247;
+  font-size: 0.74rem;
+  font-weight: 800;
+}
+
+.connectedBadge,
+.mapped,
+.unmapped {
+  color: #287247;
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.unmapped {
+  color: #806223;
+}
+
+.mediaRow {
+  align-items: flex-start;
+}
+
+.mediaInfo {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.4rem;
+  color: #35433b;
+  overflow-wrap: anywhere;
+}
+
+.mediaInfo > span {
+  color: #718078;
+  font-size: 0.8rem;
+}
+
+.mediaInfo p {
+  margin: 0.2rem 0;
+  white-space: pre-wrap;
+}
+
+.mediaInfo a {
+  width: fit-content;
+  color: #287247;
+  text-underline-offset: 2px;
+}
+
+.mapping {
+  display: flex;
+  width: min(20rem, 38%);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.55rem;
+}
+
+.mapping label {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 0.35rem;
+  color: #35433b;
+  font-size: 0.77rem;
+  font-weight: 650;
+}
+
+.mapping select {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid #d7dfd9;
+  border-radius: 6px;
+  background: #fff;
+  color: #26342d;
+  font: inherit;
+  font-weight: 400;
+}
+
+.loadMore {
+  display: flex;
+  justify-content: center;
+  padding: 1rem;
+}
+
+@media (max-width: 760px) {
+  .header,
+  .accountHeader {
+    flex-direction: column;
+  }
+
+  .mediaRow {
+    flex-direction: column;
+  }
+
+  .mapping {
+    width: 100%;
+  }
+}

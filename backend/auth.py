@@ -14,6 +14,8 @@ from backend.database import engine, user_types_table, users_table
 
 
 ADMIN_USER_TYPE_ID = 1
+BUSINESS_MANAGER_USER_TYPE_ID = 2
+SALES_PERSON_USER_TYPE_ID = 3
 ACTIVE_STATUS = 1
 password_hash = PasswordHash.recommended()
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -113,6 +115,30 @@ def admin_user(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Administrator access required",
+        )
+    return user
+
+
+def business_manager_user(
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    """Require an active BUSINESS_MANAGER user."""
+    if user["user_type_id"] != BUSINESS_MANAGER_USER_TYPE_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Business Manager access required",
+        )
+    return user
+
+
+def sales_person_user(
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    """Require an active SALES_AGENT user."""
+    if user["user_type_id"] != SALES_PERSON_USER_TYPE_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sales Person access required",
         )
     return user
 

@@ -5,6 +5,8 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
+const namePattern = /^\p{L}+(?: +\p{L}+)*$/u;
+const emailPattern = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,}$/;
 
 type SalesPerson = {
   user_id: number;
@@ -60,7 +62,9 @@ export default function EditSalesPerson() {
     event.preventDefault();
     setError("");
     if (!form.first_name.trim()) { setError("First name is required."); return; }
-    if (!form.email.trim() || !form.email.includes("@") || form.email.startsWith("@") || form.email.endsWith("@")) { setError("Enter a valid email address."); return; }
+    if (!namePattern.test(form.first_name.trim())) { setError("First name must contain letters only."); return; }
+    if (form.last_name.trim() && !namePattern.test(form.last_name.trim())) { setError("Last name must contain letters only."); return; }
+    if (!emailPattern.test(form.email.trim())) { setError("Please enter a valid email address."); return; }
     setIsSaving(true);
     try {
       const response = await fetch(`${apiUrl}/admin/sales-persons/${params.id}`, {
@@ -71,6 +75,7 @@ export default function EditSalesPerson() {
       const body = await response.json().catch(() => ({}));
       if (response.status === 401) { sessionStorage.removeItem("access_token"); router.replace("/"); return; }
       if (!response.ok) throw new Error(body.detail || "Unable to update sales person");
+      sessionStorage.setItem("admin-sales-person-success", "Sales Person updated successfully.");
       router.push("/admin/sales-persons");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to update sales person");

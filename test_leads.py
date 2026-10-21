@@ -55,6 +55,9 @@ class FakeEngine:
 
 
 class MutationConnection:
+    def __init__(self):
+        self.update_statement = None
+
     def __enter__(self):
         return self
 
@@ -64,6 +67,7 @@ class MutationConnection:
     def execute(self, statement):
         if statement.is_select:
             return FakeResult(rows=[(1,)])
+        self.update_statement = statement
         return type("MutationResult", (), {"rowcount": 1})()
 
 
@@ -198,3 +202,34 @@ def test_admin_can_update_and_delete_lead(monkeypatch):
     assert update_response.json() == {"updated": True, "lead_id": 1}
     assert delete_response.status_code == 200
     assert delete_response.json() == {"deleted": True, "lead_id": 1}
+
+
+def test_admin_can_update_lead_with_trimmed_spaced_name(monkeypatch):
+    engine = MutationEngine()
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/leads/1", json={"name": "  John Mathew  "}
+    )
+
+    assert response.status_code == 200
+    assert engine.connection.update_statement.compile().params["name"] == (
+        "John Mathew"
+    )
+
+
+def test_admin_lead_update_rejects_invalid_name(monkeypatch):
+    engine = MutationEngine()
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/leads/1", json={"name": "Lead@123"}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "Please enter a valid lead name using letters only."
+    )
+    assert engine.connection.update_statement is None

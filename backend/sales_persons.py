@@ -1,6 +1,7 @@
 """Sales Person administration routes for the CRM backend."""
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -40,6 +41,21 @@ class SalesPersonResponse(BaseModel):
     email: str
     phone: str | None
     status: int
+
+
+def _is_valid_name(value: str) -> bool:
+    return bool(re.fullmatch(r"[^\W\d_]+(?: +[^\W\d_]+)*", value))
+
+
+def _is_valid_email(value: str) -> bool:
+    return bool(re.fullmatch(
+        r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+        r"(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
+        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+        r"\.[A-Za-z]{2,}",
+        value,
+    ))
 
 
 def _sales_person_response(row: Any) -> dict[str, Any]:
@@ -109,17 +125,26 @@ def create_admin_sales_person(
     last_name = (
         sales_person.last_name.strip() if sales_person.last_name else None
     )
+    last_name = last_name or None
     email = sales_person.email.strip().lower()
     phone = sales_person.phone.strip() if sales_person.phone else None
     if not first_name:
         raise HTTPException(status_code=422, detail="First name is required")
-    if (
-        not email
-        or "@" not in email
-        or email.startswith("@")
-        or email.endswith("@")
-    ):
-        raise HTTPException(status_code=422, detail="Invalid email address")
+    if not _is_valid_name(first_name):
+        raise HTTPException(
+            status_code=422,
+            detail="First name must contain letters only.",
+        )
+    if last_name is not None and not _is_valid_name(last_name):
+        raise HTTPException(
+            status_code=422,
+            detail="Last name must contain letters only.",
+        )
+    if not _is_valid_email(email):
+        raise HTTPException(
+            status_code=422,
+            detail="Please enter a valid email address.",
+        )
     if not sales_person.password:
         raise HTTPException(status_code=422, detail="Password is required")
     if sales_person.password != sales_person.confirm_password:
@@ -202,17 +227,26 @@ def update_admin_sales_person(
     last_name = (
         sales_person.last_name.strip() if sales_person.last_name else None
     )
+    last_name = last_name or None
     email = sales_person.email.strip().lower()
     phone = sales_person.phone.strip() if sales_person.phone else None
     if not first_name:
         raise HTTPException(status_code=422, detail="First name is required")
-    if (
-        not email
-        or "@" not in email
-        or email.startswith("@")
-        or email.endswith("@")
-    ):
-        raise HTTPException(status_code=422, detail="Invalid email address")
+    if not _is_valid_name(first_name):
+        raise HTTPException(
+            status_code=422,
+            detail="First name must contain letters only.",
+        )
+    if last_name is not None and not _is_valid_name(last_name):
+        raise HTTPException(
+            status_code=422,
+            detail="Last name must contain letters only.",
+        )
+    if not _is_valid_email(email):
+        raise HTTPException(
+            status_code=422,
+            detail="Please enter a valid email address.",
+        )
     if sales_person.status not in (1, 2):
         raise HTTPException(
             status_code=422, detail="Invalid sales person status")

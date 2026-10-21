@@ -5,6 +5,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
+const namePattern = /^\p{L}+(?: +\p{L}+)*$/u;
+const emailPattern = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,}$/;
 
 function EyeIcon({ isVisible }: { isVisible: boolean }) {
   return (
@@ -39,10 +41,9 @@ export default function NewSalesPerson() {
     event.preventDefault();
     setError("");
     if (!form.first_name.trim()) { setError("First name is required."); return; }
-    if (!form.email.trim() || !form.email.includes("@") || form.email.startsWith("@") || form.email.endsWith("@")) {
-      setError("Enter a valid email address.");
-      return;
-    }
+    if (!namePattern.test(form.first_name.trim())) { setError("First name must contain letters only."); return; }
+    if (form.last_name.trim() && !namePattern.test(form.last_name.trim())) { setError("Last name must contain letters only."); return; }
+    if (!emailPattern.test(form.email.trim())) { setError("Please enter a valid email address."); return; }
     if (!form.password) { setError("Password is required."); return; }
     if (form.password !== form.confirm_password) { setError("Passwords do not match."); return; }
 
@@ -71,6 +72,7 @@ export default function NewSalesPerson() {
         return;
       }
       if (!response.ok) throw new Error(body.detail || "Unable to create sales person");
+      sessionStorage.setItem("admin-sales-person-success", "Sales Person added successfully.");
       router.push("/admin/sales-persons");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to create sales person");

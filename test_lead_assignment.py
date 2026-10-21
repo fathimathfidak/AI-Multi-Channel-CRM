@@ -1,6 +1,5 @@
 import pytest
 
-import backend.lead_assignment as assignment_module
 import test_meta_lead as module
 
 
@@ -8,8 +7,6 @@ ACTIVE_AGENTS = [(2,), (9,), (10,)]
 
 
 def reset_assignment_sequence_state():
-    assignment_module._notification_counts_by_salesperson.clear()
-    assignment_module._notification_lead_ids_by_salesperson.clear()
     AssignmentCursor.arrival_sequence = 0
     AssignmentCursor.assignment_id_sequence = 0
 
@@ -219,10 +216,19 @@ def test_assignment_sequence_for_nine_newly_arriving_leads(monkeypatch):
     notifications = [
         params for kind, params in records if kind == "notification"
     ]
-    assert len(notifications) == 1
-    assert notifications[0]["sales_person_id"] == 2
-    assert notifications[0]["lead_id"] == 1
-    assert notifications[0]["message"] == "You have 1 new lead assigned to you."
+    assert len(notifications) == 9
+    assert [notification["sales_person_id"] for notification in notifications] == (
+        [2] * 4 + [9] * 4 + [10]
+    )
+    assert [notification["lead_id"] for notification in notifications] == list(
+        range(1, 10)
+    )
+    assert sum(
+        "You have 1 new lead assigned to you." in query
+        for connection in connections
+        for query, _params in connection.cursor_instance.queries
+        if "INSERT INTO public.notification_table" in query
+    ) == 9
 
 
 def test_four_leads_create_one_count_notification(monkeypatch):
@@ -244,11 +250,16 @@ def test_four_leads_create_one_count_notification(monkeypatch):
     notifications = [
         params for kind, params in records if kind == "notification"
     ]
-    assert len(notifications) == 1
-    assert notifications[0]["lead_id"] == 1
-    assert notifications[0]["message"] == (
-        "You have 4 new leads assigned to you."
-    )
+    assert len(notifications) == 4
+    assert [notification["lead_id"] for notification in notifications] == [
+        1, 2, 3, 4
+    ]
+    assert sum(
+        "You have 1 new lead assigned to you." in query
+        for connection in connections
+        for query, _params in connection.cursor_instance.queries
+        if "INSERT INTO public.notification_table" in query
+    ) == 4
 
 
 def test_assignment_sequence_uses_new_lead_count_not_lead_id(monkeypatch):
@@ -318,8 +329,8 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
     assert "VALUES (%(id)s, %(lead_id)s, %(user_id)s, 2" in assignment_sql
     assert notification["sales_person_id"] == 2
     assert notification["lead_id"] == 1
-    assert notification["message"] == "You have 1 new lead assigned to you."
     assert "'New Lead Assigned'" in notification_sql
+    assert "You have 1 new lead assigned to you." in notification_sql
     assert "FALSE" in notification_sql
     assert connection.commits == 1
 

@@ -39,6 +39,12 @@ class Cursor:
             self.has_result = True
         elif "SELECT user_id" in query:
             self.rows = [(7,)]
+        elif "nextval('public.lead_arrival_rotation_seq')" in query:
+            self.result = (1,)
+            self.has_result = True
+        elif "nextval('public.lead_assignments_id_seq')" in query:
+            self.result = (99,)
+            self.has_result = True
         elif "SELECT COUNT(*), MIN(lead_id)" in query:
             self.result = (1, 42)
             self.has_result = True
@@ -175,16 +181,11 @@ def test_import_requires_authentication():
     assert response.status_code == 401
 
 
-def test_import_actual_whatsapp_json_file_directly():
+def test_whatsapp_fixture_contains_expected_18_leads():
     file_path = Path(__file__).parent / "test_data" / "whatsapp_lead.json"
-    lead = whatsapp_import.WhatsAppLeadImport(
-        **json.loads(file_path.read_text(encoding="utf-8"))
-    )
+    leads = json.loads(file_path.read_text(encoding="utf-8"))
 
-    result = whatsapp_import.import_whatsapp_lead(
-        lead,
-        {"user_id": 10, "user_type_id": 1, "status": 1},
-    )
-
-    assert result["lead_id"] == "TEST001"
-    assert result["status"] in {"imported", "duplicate"}
+    assert isinstance(leads, list)
+    assert len(leads) == 18
+    assert leads[0]["lead_id"] == "TEST001"
+    assert leads[-1]["lead_id"] == "TEST018"

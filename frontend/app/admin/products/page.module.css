@@ -1,0 +1,225 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.page :global(.leads-header) {
+  margin-bottom: 0.25rem;
+}
+
+.page :global(.submit-button) {
+  min-height: 2.55rem;
+  padding: 0.7rem 1rem;
+  cursor: pointer;
+}
+
+.page :global(.submit-button:disabled),
+.page :global(.table-action:disabled) {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.form {
+  padding: 1.25rem;
+  border: 1px solid #e0e7e1;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 10px 26px rgba(35, 52, 42, 0.055);
+}
+
+.formHeading,
+.formActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.formHeading {
+  margin-bottom: 1.1rem;
+}
+
+.formHeading h2 {
+  margin: 0;
+  color: #1d2a25;
+  font-size: 1.15rem;
+}
+
+.formHeading p {
+  margin: 0.3rem 0 0;
+  color: #75817a;
+  font-size: 0.82rem;
+}
+
+.closeButton {
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid #e1e7e2;
+  border-radius: 6px;
+  background: #fff;
+  color: #5e6a63;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.4rem;
+  color: #35433b;
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+
+.field input,
+.field textarea,
+.field select {
+  width: 100%;
+  min-height: 2.55rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #d7dfd9;
+  border-radius: 6px;
+  background: #fff;
+  color: #26342d;
+  font: inherit;
+  font-weight: 400;
+}
+
+.field textarea {
+  min-height: 5.5rem;
+  resize: vertical;
+}
+
+.field input:focus,
+.field textarea:focus,
+.field select:focus {
+  border-color: #5a9b70;
+  outline: 3px solid rgba(90, 155, 112, 0.14);
+}
+
+.field input[type="file"] {
+  padding: 0.45rem;
+}
+
+.wide {
+  grid-column: 1 / -1;
+}
+
+.help {
+  color: #75817a;
+  font-size: 0.72rem;
+  font-weight: 400;
+}
+
+.formActions {
+  justify-content: flex-end;
+  margin-top: 1.2rem;
+  padding-top: 1rem;
+  border-top: 1px solid #edf0ed;
+}
+
+.tableWrap {
+  max-height: min(68vh, 48rem);
+}
+
+.table {
+  min-width: 1040px;
+}
+
+.table td {
+  vertical-align: middle;
+}
+
+.actionsCell {
+  vertical-align: middle;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+}
+
+.currentImage {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  color: #75817a;
+  font-size: 0.72rem;
+  font-weight: 400;
+}
+
+.currentImage img {
+  width: 3.25rem;
+  height: 3.25rem;
+  border: 1px solid #e1e7e2;
+  border-radius: 7px;
+  object-fit: cover;
+}
+
+.description {
+  max-width: 19rem;
+  white-space: normal !important;
+  line-height: 1.45;
+}
+
+.productImage {
+  display: block;
+  width: 3.25rem;
+  height: 3.25rem;
+  border: 1px solid #e1e7e2;
+  border-radius: 7px;
+  background: #f8faf8;
+  object-fit: cover;
+}
+
+.imagePlaceholder {
+  display: grid;
+  width: 3.25rem;
+  height: 3.25rem;
+  place-items: center;
+  border: 1px dashed #d7dfd9;
+  border-radius: 7px;
+  color: #87938c;
+  font-size: 0.62rem;
+  text-align: center;
+}
+
+.empty {
+  padding: 2rem !important;
+  color: #75817a !important;
+  text-align: center;
+}
+
+@media (max-width: 700px) {
+  .page {
+    gap: 1rem;
+  }
+
+  .page :global(.leads-header) {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .fields {
+    grid-template-columns: 1fr;
+  }
+
+  .wide {
+    grid-column: auto;
+  }
+
+  .form {
+    padding: 1rem;
+  }
+}

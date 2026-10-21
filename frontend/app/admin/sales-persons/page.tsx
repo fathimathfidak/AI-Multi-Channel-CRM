@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 
@@ -31,6 +31,33 @@ export default function AdminSalesPersons() {
   const [result, setResult] = useState<SalesPersonsResponse | null>(null);
   const [page, setPage] = useState(1);
   const [error, setError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+  const successTimeout = useRef<number | null>(null);
+
+  useEffect(() => {
+    const message = sessionStorage.getItem("admin-sales-person-success");
+    if (!message) return;
+    sessionStorage.removeItem("admin-sales-person-success");
+    setSuccessMessage(message);
+  }, []);
+
+  useEffect(() => {
+    if (successTimeout.current !== null) {
+      window.clearTimeout(successTimeout.current);
+      successTimeout.current = null;
+    }
+    if (!successMessage) return;
+    successTimeout.current = window.setTimeout(() => {
+      successTimeout.current = null;
+      setSuccessMessage("");
+    }, 3000);
+    return () => {
+      if (successTimeout.current !== null) {
+        window.clearTimeout(successTimeout.current);
+        successTimeout.current = null;
+      }
+    };
+  }, [successMessage]);
 
   async function deleteSalesPerson(salesPerson: SalesPerson) {
     if (!window.confirm(`Delete ${salesPerson.first_name} ${salesPerson.last_name || "this sales person"}?`)) return;
@@ -89,6 +116,7 @@ export default function AdminSalesPersons() {
           <Link className="submit-button add-customer-button" href="/admin/sales-persons/new">+ Add Sales Person</Link>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
+        {successMessage && <p className="success-message" role="status">{successMessage}</p>}
         <div className="leads-table-wrap">
           <table className="leads-table sales-persons-table">
             <thead>

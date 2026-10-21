@@ -1,6 +1,7 @@
 """Lead administration routes for the CRM backend."""
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -46,6 +47,20 @@ class LeadUpdate(BaseModel):
     campaign_id: str | None = None
     location: str | None = None
     priority_id: int | None = None
+
+
+def _validate_lead_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    trimmed_name = name.strip()
+    if not trimmed_name:
+        return None
+    if not re.fullmatch(r"[^\W\d_]+(?: +[^\W\d_]+)*", trimmed_name):
+        raise HTTPException(
+            status_code=422,
+            detail="Please enter a valid lead name using letters only.",
+        )
+    return trimmed_name
 
 
 @router.get("/leads")
@@ -147,6 +162,8 @@ def update_admin_lead(
 ) -> dict[str, Any]:
     """Update editable fields on one CRM lead."""
     values = changes.model_dump(exclude_unset=True)
+    if "name" in values:
+        values["name"] = _validate_lead_name(values["name"])
     if "market_source_id" in values and values["market_source_id"] is not None:
         source_exists = select(market_sources_table.c.market_source_id).where(
             market_sources_table.c.market_source_id

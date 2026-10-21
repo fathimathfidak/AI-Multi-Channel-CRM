@@ -250,6 +250,75 @@ def test_admin_can_create_sales_person_with_hashed_password(monkeypatch):
     assert "password_hash" not in response.text
 
 
+def test_sales_person_create_accepts_valid_email(monkeypatch):
+    engine = CreateEngine()
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post(
+        "/admin/sales-persons",
+        json=create_payload(email=" user.name@company.co.in "),
+    )
+
+    assert response.status_code == 201
+    assert engine.connection.insert_statement.compile().params["email"] == (
+        "user.name@company.co.in"
+    )
+
+
+def test_sales_person_create_rejects_invalid_email(monkeypatch):
+    engine = CreateEngine()
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post(
+        "/admin/sales-persons", json=create_payload(email="user@@gmail.com")
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Please enter a valid email address."
+    assert engine.connection.insert_statement is None
+
+
+def test_admin_can_create_sales_person_with_spaced_names(monkeypatch):
+    engine = CreateEngine()
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post(
+        "/admin/sales-persons",
+        json=create_payload(first_name="  Sales Person ",
+                            last_name="  Team Lead  "),
+    )
+
+    assert response.status_code == 201
+    values = engine.connection.insert_statement.compile().params
+    assert values["first_name"] == "Sales Person"
+    assert values["last_name"] == "Team Lead"
+
+
+def test_create_rejects_numbers_in_first_name(monkeypatch):
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post(
+        "/admin/sales-persons", json=create_payload(first_name="John123")
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "First name must contain letters only."
+
+
+def test_create_rejects_numbers_in_last_name(monkeypatch):
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post(
+        "/admin/sales-persons", json=create_payload(last_name="Fathima2")
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Last name must contain letters only."
+
+
 def test_inactive_status_maps_to_two(monkeypatch):
     engine = CreateEngine()
     monkeypatch.setattr(sales_persons, "engine", engine)
@@ -413,6 +482,89 @@ def test_admin_can_update_sales_person_without_changing_password(monkeypatch):
     assert engine.connection.updated_values["status"] == 2
     assert engine.connection.updated_values["updated_by"] == ADMIN["user_id"]
     assert "password" not in engine.connection.updated_values
+
+
+def test_sales_person_update_accepts_valid_email(monkeypatch):
+    engine = EditEngine(sales_person_row())
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/sales-persons/31",
+        json={
+            "first_name": "John",
+            "last_name": "Person",
+            "email": "user@company.in",
+            "phone": None,
+            "status": 1,
+        },
+    )
+
+    assert response.status_code == 200
+    assert engine.connection.updated_values["email"] == "user@company.in"
+
+
+def test_sales_person_update_rejects_invalid_email(monkeypatch):
+    engine = EditEngine(sales_person_row())
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/sales-persons/31",
+        json={
+            "first_name": "John",
+            "last_name": "Person",
+            "email": "user@gmail",
+            "phone": None,
+            "status": 1,
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Please enter a valid email address."
+    assert engine.connection.updated_values is None
+
+
+def test_update_rejects_numbers_in_first_name(monkeypatch):
+    engine = EditEngine(sales_person_row())
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/sales-persons/31",
+        json={
+            "first_name": "123John",
+            "last_name": "Person",
+            "email": "fida@example.com",
+            "phone": None,
+            "status": 1,
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "First name must contain letters only."
+    assert engine.connection.updated_values is None
+
+
+def test_update_rejects_numbers_in_last_name(monkeypatch):
+    engine = EditEngine(sales_person_row())
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/sales-persons/31",
+        json={
+            "first_name": "John",
+            "last_name": "John@123",
+            "email": "fida@example.com",
+            "phone": None,
+            "status": 1,
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Last name must contain letters only."
+    assert engine.connection.updated_values is None
 
 
 def test_duplicate_sales_person_email_is_rejected(monkeypatch):

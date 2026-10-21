@@ -11,6 +11,7 @@ from sqlalchemy import (
     create_engine,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.config import database_url
 
@@ -39,6 +40,17 @@ users_table = Table(
     Column("updated_at"),
     Column("created_by", Integer),
     Column("updated_by", Integer),
+)
+business_manager_assignments_table = Table(
+    "business_manager_assignments",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("business_manager_id", Integer, ForeignKey("users.user_id")),
+    Column("sales_person_id", Integer, ForeignKey("users.user_id")),
+    Column("assigned_type_id", Integer),
+    Column("assigned_at"),
+    Column("unassigned_at"),
+    Column("comments", Text),
 )
 lead_assignments_table = Table(
     "lead_assignments",
@@ -69,6 +81,48 @@ priority_table = Table(
     Column("priority_id", Integer, primary_key=True),
     Column("name", String),
 )
+task_types_table = Table(
+    "task_types",
+    metadata,
+    Column("task_type_id", Integer, primary_key=True),
+    Column("name", String),
+)
+tasks_table = Table(
+    "tasks",
+    metadata,
+    Column("task_id", Integer, primary_key=True),
+    Column("assigned_to", JSONB),
+    Column("title", String),
+    Column("description", Text),
+    Column("task_type", Integer, ForeignKey("task_types.task_type_id")),
+    Column("priority", Integer, ForeignKey("priority.priority_id")),
+    Column("status", Integer),
+    Column("created_at"),
+    Column("completed_at"),
+    Column("assigned_by", Integer, ForeignKey("users.user_id")),
+)
+notification_table = Table(
+    "notification_table",
+    metadata,
+    Column("n_id", Integer, primary_key=True),
+    Column("sales_person_id", Integer, ForeignKey("users.user_id")),
+    Column("lead_id", Integer, ForeignKey("leads.lead_id"), nullable=True),
+    Column("task_id", Integer, ForeignKey("tasks.task_id"), nullable=True),
+    Column("follow_up_id", Integer, ForeignKey(
+        "follow_ups.follow_id"), nullable=True),
+    Column("created_datetime"),
+    Column("title", String),
+    Column("message", Text),
+    Column("type", Integer),
+    Column("is_read"),
+    Column("read_at"),
+)
+notification_types_table = Table(
+    "notification_types",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("name", String),
+)
 market_types_table = Table(
     "market_types",
     metadata,
@@ -93,4 +147,38 @@ leads_table = Table(
     Column("meta_leadgen_id", String, unique=True),
     Column("created_at"),
     Column("updated_at"),
+)
+follow_ups_table = Table(
+    "follow_ups",
+    metadata,
+    Column("follow_id", Integer, primary_key=True),
+    Column("f_lead_id", Integer, ForeignKey("leads.lead_id")),
+    Column("f_datetime"),
+    Column("f_type", Integer, ForeignKey("follow_up_types.follow_up_type_id")),
+    Column("f_status", Integer, ForeignKey(
+        "follow_up_status.follow_up_status_id")),
+    Column("f_notes", Text, nullable=True),
+    Column("f_next_datetime", nullable=True),
+    Column("f_purpose", Integer, ForeignKey(
+        "follow_up_purpose.follow_up_purpose_id")),
+    Column("created_by", Integer, ForeignKey("users.user_id")),
+    Column("f_created_at"),
+)
+follow_up_types_table = Table(
+    "follow_up_types",
+    metadata,
+    Column("follow_up_type_id", Integer, primary_key=True),
+    Column("name", String),
+)
+follow_up_status_table = Table(
+    "follow_up_status",
+    metadata,
+    Column("follow_up_status_id", Integer, primary_key=True),
+    Column("name", String),
+)
+follow_up_purpose_table = Table(
+    "follow_up_purpose",
+    metadata,
+    Column("follow_up_purpose_id", Integer, primary_key=True),
+    Column("name", String),
 )

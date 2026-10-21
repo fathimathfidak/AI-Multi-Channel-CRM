@@ -1,6 +1,7 @@
 """Backend configuration loaded from environment variables."""
 
 import os
+import re
 
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
@@ -50,3 +51,37 @@ def jwt_secret_key() -> str:
 def jwt_access_token_minutes() -> int:
     """Return the access token lifetime in minutes."""
     return int(os.getenv("JWT_ACCESS_TOKEN_MINUTES", "60"))
+
+
+def meta_app_id() -> str:
+    return _required_setting("META_APP_ID")
+
+
+def meta_app_secret() -> str:
+    return _required_setting("META_APP_SECRET")
+
+
+def instagram_redirect_uri() -> str:
+    return _required_setting("INSTAGRAM_REDIRECT_URI")
+
+
+def meta_graph_api_version() -> str:
+    version = os.getenv("META_GRAPH_API_VERSION", "v25.0")
+    if not re.fullmatch(r"v\d+\.\d+", version):
+        raise RuntimeError("META_GRAPH_API_VERSION must look like v25.0")
+    return version
+
+
+def instagram_token_encryption_key() -> str:
+    return _required_setting("INSTAGRAM_TOKEN_ENCRYPTION_KEY")
+
+
+def frontend_base_url() -> str:
+    return os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
+
+
+def _required_setting(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"{name} is not configured")
+    return value

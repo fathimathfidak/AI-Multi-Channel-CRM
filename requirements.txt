@@ -4,7 +4,9 @@ psycopg[binary]
 SQLAlchemy
 alembic
 fastapi
+python-multipart
 uvicorn[standard]
 httpx2
 PyJWT
 pwdlib[argon2]
+cryptography>=44.0.0

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const pageSize = 50;
+const leadNamePattern = /^\p{L}+(?: +\p{L}+)*$/u;
 
 type User = {
   first_name: string;
@@ -75,6 +76,12 @@ export default function AdminLeads() {
   const [successMessage, setSuccessMessage] = useState("");
 
   useEffect(() => {
+    if (successMessage !== "Lead updated successfully.") return;
+    const timeout = window.setTimeout(() => setSuccessMessage(""), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [successMessage]);
+
+  useEffect(() => {
     const token = sessionStorage.getItem("access_token");
     if (!token) {
       router.replace("/");
@@ -136,15 +143,20 @@ export default function AdminLeads() {
   async function saveLead(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!editingLead) return;
-    setIsSaving(true);
     setSaveError("");
+    const leadName = editingLead.name.trim();
+    if (leadName && !leadNamePattern.test(leadName)) {
+      setSaveError("Please enter a valid lead name using letters only.");
+      return;
+    }
+    setIsSaving(true);
     const token = sessionStorage.getItem("access_token");
     try {
       const response = await fetch(`${apiUrl}/admin/leads/${editingLead.lead_id}`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: editingLead.name || null,
+          name: leadName || null,
           company: editingLead.company || null,
           email: editingLead.email || null,
           phone: editingLead.phone || null,
@@ -162,7 +174,7 @@ export default function AdminLeads() {
         ...current,
         leads: current.leads.map((lead) => lead.lead_id === editingLead.lead_id ? {
           ...lead,
-          name: editingLead.name || null,
+          name: leadName || null,
           company: editingLead.company || null,
           email: editingLead.email || null,
           phone: editingLead.phone || null,
