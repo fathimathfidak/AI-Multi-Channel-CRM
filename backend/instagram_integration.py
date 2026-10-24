@@ -262,7 +262,11 @@ def _exchange_token(
             "Meta did not return an Instagram Professional account")
     scopes = short_token_data.get(
         "permissions",
-        "instagram_business_basic,instagram_business_manage_comments",
+        (
+            "instagram_business_basic,"
+            "instagram_business_manage_comments,"
+            "instagram_business_content_publish"
+        ),
     )
     if isinstance(scopes, list):
         scopes = ",".join(str(scope) for scope in scopes)
@@ -349,7 +353,8 @@ def start_instagram_connection(
             "response_type": "code",
             "scope": (
                 "instagram_business_basic,"
-                "instagram_business_manage_comments"
+                "instagram_business_manage_comments,"
+                "instagram_business_content_publish"
             ),
             "state": state,
         })

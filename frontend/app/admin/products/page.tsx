@@ -35,6 +35,71 @@ export default function AdminProducts() {
   const [isSaving, setIsSaving] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [isLoadingProduct, setIsLoadingProduct] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [publishingId, setPublishingId] = useState<number | null>(null);
+  const [publishingInstagramId, setPublishingInstagramId] = useState<number | null>(null);
+
+  async function publishToFacebook(productId: number) {
+    if (publishingId) return;
+    setPublishingId(productId);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(
+        `${apiUrl}/admin/products/${productId}/publish/facebook`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+          },
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to publish vehicle to Facebook.");
+      }
+      setNotice("Vehicle advertisement published to Facebook successfully.");
+    } catch (publishError) {
+      setError(
+        publishError instanceof Error
+          ? publishError.message
+          : "Unable to publish vehicle to Facebook.",
+      );
+    } finally {
+      setPublishingId(null);
+    }
+  }
+
+  async function publishToInstagram(productId: number) {
+    if (publishingInstagramId) return;
+    setPublishingInstagramId(productId);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(
+        `${apiUrl}/admin/products/${productId}/publish/instagram`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+          },
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to publish vehicle to Instagram.");
+      }
+      setNotice("Vehicle advertisement published to Instagram successfully.");
+    } catch (publishError) {
+      setError(
+        publishError instanceof Error
+          ? publishError.message
+          : "Unable to publish vehicle to Instagram.",
+      );
+    } finally {
+      setPublishingInstagramId(null);
+    }
+  }
 
   async function loadProducts() {
     const response = await fetch(`${apiUrl}/admin/products`, {
@@ -247,6 +312,12 @@ export default function AdminProducts() {
             </p>
           )}
 
+          {notice && (
+            <p className="success-message" role="status">
+              {notice}
+            </p>
+          )}
+
           <div
             className={`leads-table-wrap ${styles.tableWrap}`}
           >
@@ -369,6 +440,32 @@ export default function AdminProducts() {
                             }
                           >
                             Delete
+                          </button>
+
+                          <button
+                            type="button"
+                            className="table-action"
+                            disabled={publishingId === product.product_id}
+                            onClick={() =>
+                              publishToFacebook(product.product_id)
+                            }
+                          >
+                            {publishingId === product.product_id
+                              ? "Publishing..."
+                              : "Publish to Facebook"}
+                          </button>
+
+                          <button
+                            type="button"
+                            className="table-action"
+                            disabled={publishingInstagramId === product.product_id}
+                            onClick={() =>
+                              publishToInstagram(product.product_id)
+                            }
+                          >
+                            {publishingInstagramId === product.product_id
+                              ? "Publishing..."
+                              : "Publish to Instagram"}
                           </button>
                         </div>
                       </td>
