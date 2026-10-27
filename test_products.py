@@ -47,6 +47,7 @@ class ProductsConnection:
         self.existing_facebook_post = None
         self.existing_instagram_post = None
         self.instagram_account = None
+        self.facebook_accounts = []
         self.social_post_insert = None
         self.social_post_update = None
         self.fail_social_post_insert = False
@@ -88,6 +89,14 @@ class ProductsConnection:
                 return Result(row=self.existing_instagram_post)
             return Result(row=self.existing_facebook_post)
         if "FROM public.social_accounts" in sql:
+            if "platform = 'Facebook'" in sql:
+                if parameters and "id" in parameters:
+                    acc = next((a for a in self.facebook_accounts if a["social_account_id"] == parameters["id"]), None)
+                    return Result(row=acc)
+                if parameters and "page_id" in parameters:
+                    acc = next((a for a in self.facebook_accounts if str(a.get("external_account_id")) == str(parameters["page_id"])), None)
+                    return Result(row=acc)
+                return Result(rows=self.facebook_accounts)
             return Result(row=self.instagram_account)
         if "UPDATE public.social_media_posts" in sql:
             self.social_post_update = parameters
@@ -973,6 +982,7 @@ def test_publish_product_to_facebook_missing_page_post_id_rejects_photo_id(
         "product_id": 14,
         "external_post_id": "photo_1001",
         "post_title": "Desk Lamp",
+        "social_account_id": None,
     }
 
 
@@ -1020,7 +1030,138 @@ def test_publish_product_to_facebook_retry_recovers_page_post_id(
         "social_post_id": 77,
         "external_post_id": "123456789_recovered_999",
         "post_url": "https://www.facebook.com/123456789_recovered_999",
+        "social_account_id": None,
     }
+
+
+def test_publish_product_to_facebook_requires_explicit_page_selection_when_pages_connected(
+    monkeypatch, tmp_path
+):
+    import backend.token_encryption as token_encryption
+    engine = ProductsEngine()
+    enc1 = token_encryption.encrypt_facebook_token("token-auto-demo")
+    enc2 = token_encryption.encrypt_facebook_token("token-other-biz")
+    engine.connection.facebook_accounts = [
+        {
+            "social_account_id": 1,
+            "platform": "Facebook",
+            "external_account_id": "1340789112459315",
+            "username": "Auto Demo Lab",
+            "account_type": "Cars",
+            "access_token_encrypted": enc1,
+            "status": 1,
+        },
+        {
+            "social_account_id": 3,
+            "platform": "Facebook",
+            "external_account_id": "669158946280716",
+            "username": "Kitchen Accessories",
+            "account_type": "Kitchen Supply Store",
+            "access_token_encrypted": enc2,
+            "status": 1,
+        },
+    ]
+    monkeypatch.setattr(products, "engine", engine)
+    monkeypatch.setattr(products, "PRODUCTS_UPLOAD_DIR", tmp_path)
+    main.app.dependency_overrides[products.admin_user] = lambda: ADMIN
+
+    image_file = tmp_path / "0123456789abcdef0123456789abcdef.png"
+    image_file.write_bytes(b"\x89PNG\r\n\x1a\nfakeimage")
+
+    client = TestClient(main.app)
+
+    # Calling without page selection must reject with HTTP 422
+    resp_no_page = client.post("/admin/products/14/publish/facebook")
+    assert resp_no_page.status_code == 422
+    assert (
+        resp_no_page.json()["detail"]
+        == "Please select a connected Facebook Page to publish this vehicle advertisement."
+    )
+
+    # Calling with invalid page selection must reject with HTTP 404
+    resp_bad_page = client.post(
+        "/admin/products/14/publish/facebook",
+        json={"social_account_id": 999},
+    )
+    assert resp_bad_page.status_code == 404
+    assert (
+        resp_bad_page.json()["detail"]
+        == "Selected Facebook Page is not connected or inactive."
+    )
+
+
+def test_publish_product_to_facebook_explicit_page_selection_publishes_to_selected_page(
+    monkeypatch, tmp_path
+):
+    import backend.token_encryption as token_encryption
+    engine = ProductsEngine()
+    enc1 = token_encryption.encrypt_facebook_token("token-auto-demo-xyz")
+    enc2 = token_encryption.encrypt_facebook_token("token-kitchen-abc")
+    engine.connection.facebook_accounts = [
+        {
+            "social_account_id": 1,
+            "platform": "Facebook",
+            "external_account_id": "1340789112459315",
+            "username": "Auto Demo Lab",
+            "account_type": "Cars",
+            "access_token_encrypted": enc1,
+            "status": 1,
+        },
+        {
+            "social_account_id": 3,
+            "platform": "Facebook",
+            "external_account_id": "669158946280716",
+            "username": "Kitchen Accessories",
+            "account_type": "Kitchen Supply Store",
+            "access_token_encrypted": enc2,
+            "status": 1,
+        },
+    ]
+    monkeypatch.setattr(products, "engine", engine)
+    monkeypatch.setattr(products, "PRODUCTS_UPLOAD_DIR", tmp_path)
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v20.0")
+    main.app.dependency_overrides[products.admin_user] = lambda: ADMIN
+
+    image_file = tmp_path / "0123456789abcdef0123456789abcdef.png"
+    image_file.write_bytes(b"\x89PNG\r\n\x1a\nfakeimage")
+
+    captured_request = {}
+
+    def mock_post(url, data=None, files=None, timeout=None):
+        captured_request["url"] = url
+        captured_request["data"] = data
+        captured_request["files"] = files
+        return MockResponse({"id": "photo_1001", "post_id": "1340789112459315_999"})
+
+    monkeypatch.setattr(products.requests, "post", mock_post)
+
+    client = TestClient(main.app)
+
+    # Explicitly select "Auto Demo Lab" (social_account_id=1)
+    response = client.post(
+        "/admin/products/14/publish/facebook",
+        json={"social_account_id": 1},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["social_account_id"] == 1
+    assert data["page_id"] == "1340789112459315"
+    assert data["external_post_id"] == "1340789112459315_999"
+
+    # Verify Graph API was posted strictly to Auto Demo Lab
+    assert (
+        captured_request["url"]
+        == "https://graph.facebook.com/v20.0/1340789112459315/photos"
+    )
+    assert captured_request["data"]["access_token"] == "token-auto-demo-xyz"
+
+    # Verify database insert mapping contains the selected social_account_id
+    assert engine.connection.social_post_insert["social_account_id"] == 1
+    assert (
+        engine.connection.social_post_insert["external_post_id"]
+        == "1340789112459315_999"
+    )
 
 
 def test_publish_product_to_facebook_database_mapping_failure(

@@ -9,8 +9,9 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 import requests
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,6 +19,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.auth import admin_user
 from backend.config import meta_graph_api_version
 from backend.database import engine
+from backend.facebook_integration import (
+    get_active_facebook_accounts,
+    get_connected_facebook_page,
+)
+
+
+class PublishFacebookRequest(BaseModel):
+    social_account_id: int | None = None
+    page_id: str | None = None
 
 
 router = APIRouter(prefix="/admin/products", tags=["products"])
@@ -569,6 +579,7 @@ def get_product_image(filename: str) -> FileResponse:
 @router.post("/{product_id}/publish/facebook")
 def publish_product_to_facebook(
     product_id: int,
+    payload: PublishFacebookRequest | None = Body(default=None),
     _user: dict[str, Any] = Depends(admin_user),
 ) -> dict[str, Any]:
     with engine.connect() as connection:
@@ -584,15 +595,57 @@ def publish_product_to_facebook(
     if product is None:
         raise HTTPException(status_code=404, detail="Product not found")
 
+    connected_accounts = get_active_facebook_accounts(db_engine=engine)
+    req_account_id = payload.social_account_id if payload else None
+    req_page_id = payload.page_id if payload else None
+
+    selected_social_account_id: int | None = None
+    token: str | None = None
+    page_id: str | None = None
+
+    if connected_accounts:
+        if req_account_id is None and req_page_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Please select a connected Facebook Page to publish this vehicle advertisement.",
+            )
+        connected_page = get_connected_facebook_page(
+            social_account_id=req_account_id,
+            page_id=req_page_id,
+            db_engine=engine,
+        )
+        if not connected_page:
+            raise HTTPException(
+                status_code=404,
+                detail="Selected Facebook Page is not connected or inactive.",
+            )
+        token, page_id, selected_social_account_id = connected_page
+    else:
+        token = os.getenv("META_PAGE_ACCESS_TOKEN")
+        page_id = os.getenv("META_PAGE_ID", "me")
+        selected_social_account_id = None
+
+    if not token:
+        raise HTTPException(
+            status_code=503,
+            detail="Facebook Page access token is not configured",
+        )
+
     with engine.connect() as connection:
+        existing_query = (
+            "SELECT social_post_id, external_post_id, status, social_account_id "
+            "FROM public.social_media_posts "
+            "WHERE product_id = :product_id AND platform = 'Facebook' "
+        )
+        params: dict[str, Any] = {"product_id": product_id}
+        if selected_social_account_id is not None:
+            existing_query += "AND (social_account_id = :social_account_id OR social_account_id IS NULL) "
+            params["social_account_id"] = selected_social_account_id
+        existing_query += "ORDER BY social_post_id DESC LIMIT 1"
+
         existing_post = connection.execute(
-            text(
-                "SELECT social_post_id, external_post_id, status "
-                "FROM public.social_media_posts "
-                "WHERE product_id = :product_id AND platform = 'Facebook' "
-                "ORDER BY social_post_id DESC LIMIT 1"
-            ),
-            {"product_id": product_id},
+            text(existing_query),
+            params,
         ).mappings().first()
 
     if existing_post and existing_post.get("status", 1) == 1:
@@ -601,14 +654,6 @@ def publish_product_to_facebook(
             detail="Vehicle advertisement is already published to Facebook",
         )
 
-    token = os.getenv("META_PAGE_ACCESS_TOKEN")
-    if not token:
-        raise HTTPException(
-            status_code=503,
-            detail="Facebook Page access token is not configured",
-        )
-
-    page_id = os.getenv("META_PAGE_ID", "me")
     try:
         version = meta_graph_api_version().removeprefix("v")
     except RuntimeError as error:
@@ -647,6 +692,7 @@ def publish_product_to_facebook(
         update_statement = text(
             "UPDATE public.social_media_posts "
             "SET external_post_id = :external_post_id, post_url = :post_url, "
+            "social_account_id = COALESCE(:social_account_id, social_account_id), "
             "status = 1, updated_at = CURRENT_TIMESTAMP "
             "WHERE social_post_id = :social_post_id"
         )
@@ -658,6 +704,7 @@ def publish_product_to_facebook(
                         "social_post_id": existing_post["social_post_id"],
                         "external_post_id": actual_post_id,
                         "post_url": post_url,
+                        "social_account_id": selected_social_account_id,
                     },
                 )
         except Exception as error:
@@ -676,6 +723,8 @@ def publish_product_to_facebook(
             "platform": "Facebook",
             "external_post_id": actual_post_id,
             "post_url": post_url,
+            "social_account_id": selected_social_account_id,
+            "page_id": page_id,
         }
 
     image_rel_path = product["image_path"]
@@ -761,14 +810,15 @@ def publish_product_to_facebook(
                     connection.execute(
                         text(
                             "INSERT INTO public.social_media_posts "
-                            "(product_id, platform, external_post_id, post_title, post_url, status) "
+                            "(product_id, platform, external_post_id, post_title, post_url, status, social_account_id) "
                             "VALUES "
-                            "(:product_id, 'Facebook', :external_post_id, :post_title, NULL, 2)"
+                            "(:product_id, 'Facebook', :external_post_id, :post_title, NULL, 2, :social_account_id)"
                         ),
                         {
                             "product_id": product_id,
                             "external_post_id": photo_id,
                             "post_title": str(product["product_name"])[:255],
+                            "social_account_id": selected_social_account_id,
                         },
                     )
             except Exception:
@@ -788,9 +838,9 @@ def publish_product_to_facebook(
     post_url = f"https://www.facebook.com/{actual_post_id}"
     statement = text(
         "INSERT INTO public.social_media_posts "
-        "(product_id, platform, external_post_id, post_title, post_url, status) "
+        "(product_id, platform, external_post_id, post_title, post_url, status, social_account_id) "
         "VALUES "
-        "(:product_id, 'Facebook', :external_post_id, :post_title, :post_url, 1) "
+        "(:product_id, 'Facebook', :external_post_id, :post_title, :post_url, 1, :social_account_id) "
         "RETURNING social_post_id"
     )
     try:
@@ -802,6 +852,7 @@ def publish_product_to_facebook(
                     "external_post_id": actual_post_id,
                     "post_title": str(product["product_name"])[:255],
                     "post_url": post_url,
+                    "social_account_id": selected_social_account_id,
                 },
             ).mappings().first()
     except Exception as error:
@@ -820,6 +871,8 @@ def publish_product_to_facebook(
         "platform": "Facebook",
         "external_post_id": actual_post_id,
         "post_url": post_url,
+        "social_account_id": selected_social_account_id,
+        "page_id": page_id,
     }
 
 

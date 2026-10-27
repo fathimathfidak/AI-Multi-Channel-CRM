@@ -1,0 +1,143 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.4rem;
+}
+
+.tabNav {
+  display: flex;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+  border-bottom: 1px solid #dfe7e1;
+  padding-bottom: 0.5rem;
+}
+
+.tabNav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: 6px;
+  color: #55655d;
+  font-weight: 500;
+  text-decoration: none;
+  font-size: 0.95rem;
+  transition: all 0.15s ease;
+}
+
+.tabNav a:hover {
+  background: #f0f4f1;
+  color: #25352e;
+}
+
+.tabNav a.activeTab {
+  background: #e8f2ec;
+  color: #1b5e34;
+  font-weight: 700;
+}
+
+.header,
+.accountHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.header h1 {
+  margin: 0;
+  color: #25352e;
+  font-size: 1.8rem;
+}
+
+.intro,
+.accountHeader p {
+  margin: 0.45rem 0 0;
+  color: #718078;
+  line-height: 1.5;
+}
+
+.accountSection,
+.emptyState {
+  padding: 1.25rem 0;
+  border-top: 1px solid #dfe7e1;
+}
+
+.accountHeader h2,
+.emptyState h2 {
+  margin: 0;
+  color: #25352e;
+  font-size: 1.15rem;
+}
+
+.emptyState p {
+  color: #718078;
+}
+
+.accountList {
+  display: flex;
+  flex-direction: column;
+  margin-top: 1rem;
+}
+
+.accountRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 0;
+  border-top: 1px solid #e8eeea;
+}
+
+.accountSelect {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.accountSelect > span:nth-child(2) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.accountSelect small {
+  color: #718078;
+}
+
+.accountGlyph {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  flex: 0 0 2.5rem;
+  place-items: center;
+  border-radius: 7px;
+  background: #e7effa;
+  color: #1877f2;
+  font-size: 0.85rem;
+  font-weight: 800;
+}
+
+.connectedBadge {
+  color: #287247;
+  font-size: 0.78rem;
+  font-weight: 650;
+  background: #e8f5ec;
+  padding: 0.25rem 0.6rem;
+  border-radius: 12px;
+}
+
+@media (max-width: 760px) {
+  .header,
+  .accountHeader {
+    flex-direction: column;
+  }
+}

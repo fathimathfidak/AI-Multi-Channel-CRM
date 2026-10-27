@@ -28,6 +28,7 @@ class Result:
 class FacebookWebhookConnection:
     def __init__(self):
         self.processed = {}
+        self.accounts = {}
         self.posts = {
             "post-100": {
                 "product_name": "Honda Civic 2023",
@@ -82,6 +83,17 @@ class FacebookWebhookConnection:
             alt_post_id = values.get("alt_post_id")
             product = self.posts.get(post_id) or self.posts.get(alt_post_id)
             return Result(row=product)
+
+        if "FROM public.social_accounts" in sql:
+            if "social_account_id = :id" in sql:
+                acc = self.accounts.get(values.get("id"))
+                return Result(row=acc)
+            if "external_account_id = :page_id" in sql:
+                for acc in self.accounts.values():
+                    if str(acc.get("external_account_id")) == str(values.get("page_id")):
+                        return Result(row=acc)
+                return Result()
+            return Result(rows=list(self.accounts.values()))
 
         raise AssertionError(f"Unexpected SQL: {sql}")
 
@@ -262,6 +274,8 @@ def test_customer_comment_matches_prefixed_post_id(monkeypatch):
     monkeypatch.setattr(fb_webhook, "engine", engine)
     monkeypatch.setenv("META_PAGE_ACCESS_TOKEN", "test-page-access-token")
     monkeypatch.setenv("META_GRAPH_API_VERSION", "v20.0")
+    monkeypatch.delenv("FACEBOOK_APP_SECRET", raising=False)
+    monkeypatch.delenv("META_APP_SECRET", raising=False)
 
     monkeypatch.setattr(
         fb_webhook,
@@ -500,6 +514,132 @@ def test_missing_access_token_marks_comment_failed(monkeypatch):
     assert engine.connection.processed["comm-no-token"] == "failed"
 
 
+def test_comment_reply_uses_page_associated_with_original_post(monkeypatch):
+    import backend.token_encryption as token_encryption
+    engine = FacebookWebhookEngine()
+    monkeypatch.setattr(fb_webhook, "engine", engine)
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v20.0")
+
+    enc1 = token_encryption.encrypt_facebook_token("token-auto-demo-page1")
+    enc2 = token_encryption.encrypt_facebook_token("token-other-business-page2")
+
+    # 2 Pages connected in CRM
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "1340789112459315",
+        "username": "Auto Demo Lab",
+        "access_token_encrypted": enc1,
+        "status": 1,
+    }
+    engine.connection.accounts[2] = {
+        "social_account_id": 2,
+        "platform": "Facebook",
+        "external_account_id": "9999999999999999",
+        "username": "Other Business",
+        "access_token_encrypted": enc2,
+        "status": 1,
+    }
+
+    # Post is explicitly mapped to Auto Demo Lab (social_account_id=1)
+    engine.connection.posts["post-vehicle-1"] = {
+        "product_name": "Tesla Model Y 2024",
+        "selling_price": "45000.00",
+        "social_account_id": 1,
+    }
+
+    monkeypatch.setattr(
+        fb_webhook,
+        "generate_product_reply",
+        lambda name, price, text: "The Tesla Model Y 2024 price is 45000.00.",
+    )
+
+    captured_post = {}
+
+    def mock_post(url, data=None, timeout=None):
+        captured_post["url"] = url
+        captured_post["data"] = data
+        return _mock_response({"id": "reply-comm-auto-demo"})
+
+    monkeypatch.setattr(fb_webhook.requests, "post", mock_post)
+
+    client = TestClient(main.app)
+    payload = _facebook_payload(
+        comment_id="comm-tesla-1",
+        text="Is this available?",
+        from_id="cust-456",
+        from_name="Customer Bob",
+        post_id="post-vehicle-1",
+        page_id="1340789112459315",
+    )
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    assert response.json()["comment_events"] == 1
+
+    # Verify the reply strictly used Auto Demo Lab's token, never the other Page's token
+    assert captured_post["data"]["access_token"] == "token-auto-demo-page1"
+    assert engine.connection.processed["comm-tesla-1"] == "sent"
+
+
+def test_comment_reply_resolves_page_from_event_when_post_lacks_social_account_id(
+    monkeypatch,
+):
+    import backend.token_encryption as token_encryption
+    engine = FacebookWebhookEngine()
+    monkeypatch.setattr(fb_webhook, "engine", engine)
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v20.0")
+
+    enc = token_encryption.encrypt_facebook_token("token-auto-demo-page1")
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "1340789112459315",
+        "username": "Auto Demo Lab",
+        "access_token_encrypted": enc,
+        "status": 1,
+    }
+
+    # Legacy post without social_account_id
+    engine.connection.posts["post-legacy-1"] = {
+        "product_name": "BMW 3 Series",
+        "selling_price": "38000.00",
+        "social_account_id": None,
+    }
+
+    monkeypatch.setattr(
+        fb_webhook,
+        "generate_product_reply",
+        lambda name, price, text: "The BMW 3 Series price is 38000.00.",
+    )
+
+    captured_post = {}
+
+    def mock_post(url, data=None, timeout=None):
+        captured_post["url"] = url
+        captured_post["data"] = data
+        return _mock_response({"id": "reply-comm-legacy"})
+
+    monkeypatch.setattr(fb_webhook.requests, "post", mock_post)
+
+    client = TestClient(main.app)
+    payload = _facebook_payload(
+        comment_id="comm-bmw-1",
+        text="What year is this?",
+        from_id="cust-789",
+        from_name="Customer Alice",
+        post_id="post-legacy-1",
+        page_id="1340789112459315",
+    )
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+
+    # Resolved via event["page_id"] matching Auto Demo Lab's external_account_id
+    assert captured_post["data"]["access_token"] == "token-auto-demo-page1"
+    assert engine.connection.processed["comm-bmw-1"] == "sent"
+
+
 def test_facebook_processed_comments_migration(monkeypatch):
     migration = import_module(
         "backend.alembic.versions.20261023_16_create_facebook_processed_comments"
@@ -523,3 +663,160 @@ def test_facebook_processed_comments_migration(monkeypatch):
     assert "status" in columns
     assert "created_at" in columns
     assert "updated_at" in columns
+
+
+def test_facebook_webhook_endpoint_hmac_sha256_authentication(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+
+    secret = "meta-test-secret-4321"
+    monkeypatch.setenv("FACEBOOK_APP_SECRET", secret)
+    client = TestClient(main.app)
+
+    payload = _facebook_payload(
+        comment_id="comm-sig-1",
+        text="Any discount?",
+        from_id="cust-sig",
+        from_name="Signature User",
+        page_id="1340789112459315",
+    )
+    raw_body = json.dumps(payload).encode("utf-8")
+
+    # 1. Missing signature header
+    res_missing = client.post(
+        "/facebook/webhook",
+        content=raw_body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert res_missing.status_code == 403
+    assert res_missing.json()["detail"] == "Invalid Facebook webhook signature"
+
+    # 2. Invalid signature header
+    res_invalid = client.post(
+        "/facebook/webhook",
+        content=raw_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+        },
+    )
+    assert res_invalid.status_code == 403
+
+    # 3. Valid signature header
+    valid_sig = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    res_valid = client.post(
+        "/facebook/webhook",
+        content=raw_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": valid_sig,
+        },
+    )
+    assert res_valid.status_code == 200
+    assert res_valid.json()["received"] is True
+
+
+def test_facebook_webhook_restricts_automated_replies_strictly_to_auto_demo_lab(
+    monkeypatch,
+):
+    import hashlib
+    import hmac
+    import json
+    import backend.token_encryption as token_encryption
+
+    secret = "meta-test-secret-4321"
+    monkeypatch.setenv("FACEBOOK_APP_SECRET", secret)
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v20.0")
+
+    engine = FacebookWebhookEngine()
+    monkeypatch.setattr(fb_webhook, "engine", engine)
+
+    enc_auto = token_encryption.encrypt_facebook_token("token-auto-demo-lab")
+    enc_other = token_encryption.encrypt_facebook_token("token-other-business")
+
+    # Configure 2 connected pages in DB: Auto Demo Lab and Another Business Page
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "1340789112459315",
+        "username": "Auto Demo Lab",
+        "access_token_encrypted": enc_auto,
+        "status": 1,
+    }
+    engine.connection.accounts[2] = {
+        "social_account_id": 2,
+        "platform": "Facebook",
+        "external_account_id": "669158946280716",
+        "username": "Other Business Page",
+        "access_token_encrypted": enc_other,
+        "status": 1,
+    }
+
+    engine.connection.posts["post-lambo-1"] = {
+        "product_name": "Lamborghini Uruz",
+        "selling_price": "55000000.00",
+        "social_account_id": 1,
+    }
+
+    monkeypatch.setattr(
+        fb_webhook,
+        "generate_product_reply",
+        lambda name, price, text: "Lamborghini Uruz is in stock for 55000000.00.",
+    )
+
+    captured_replies = []
+
+    def mock_post(url, data=None, timeout=None):
+        captured_replies.append({"url": url, "data": data})
+        return _mock_response({"id": "reply-auto-1"})
+
+    monkeypatch.setattr(fb_webhook.requests, "post", mock_post)
+    client = TestClient(main.app)
+
+    # 1. Incoming comment on OTHER business page (669158946280716) -> Must be IGNORED
+    other_payload = _facebook_payload(
+        comment_id="comm-other-page-999",
+        text="Is this car available?",
+        from_id="cust-other",
+        from_name="Other User",
+        post_id="post-lambo-1",
+        page_id="669158946280716",
+    )
+    raw_other = json.dumps(other_payload).encode("utf-8")
+    sig_other = "sha256=" + hmac.new(secret.encode("utf-8"), raw_other, hashlib.sha256).hexdigest()
+
+    res_other = client.post(
+        "/facebook/webhook",
+        content=raw_other,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig_other},
+    )
+    assert res_other.status_code == 200
+    assert res_other.json()["comment_events"] == 0
+    # Must NOT be processed or sent
+    assert "comm-other-page-999" not in engine.connection.processed
+    assert len(captured_replies) == 0
+
+    # 2. Incoming comment on AUTO DEMO LAB (1340789112459315) -> Must be PROCESSED
+    auto_payload = _facebook_payload(
+        comment_id="comm-auto-demo-111",
+        text="Is it available ?",
+        from_id="cust-auto",
+        from_name="Real Customer",
+        post_id="post-lambo-1",
+        page_id="1340789112459315",
+    )
+    raw_auto = json.dumps(auto_payload).encode("utf-8")
+    sig_auto = "sha256=" + hmac.new(secret.encode("utf-8"), raw_auto, hashlib.sha256).hexdigest()
+
+    res_auto = client.post(
+        "/facebook/webhook",
+        content=raw_auto,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig_auto},
+    )
+    assert res_auto.status_code == 200
+    assert res_auto.json()["comment_events"] == 1
+    assert engine.connection.processed["comm-auto-demo-111"] == "sent"
+    assert len(captured_replies) == 1
+    assert captured_replies[0]["data"]["access_token"] == "token-auto-demo-lab"
+

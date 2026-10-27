@@ -306,7 +306,7 @@ def instagram_connection_status(
             "SELECT social_account_id, platform, external_account_id, "
             "username, account_type, token_expires_at, granted_scopes, status "
             "FROM public.social_accounts WHERE connected_by = :admin_id "
-            "AND status = 1 ORDER BY social_account_id"
+            "AND platform = 'Instagram' AND status = 1 ORDER BY social_account_id"
         ), {"admin_id": user["user_id"]}).mappings().all()
     return {
         "connected": bool(rows),
