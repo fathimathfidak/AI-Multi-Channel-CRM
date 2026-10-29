@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 import psycopg
 import requests
@@ -563,16 +563,10 @@ def verify_webhook(request: Request) -> PlainTextResponse:
 
 
 @app.post("/webhook")
-async def receive_webhook(request: Request) -> dict[str, Any]:
-    """Receive leadgen events, retrieve each lead from Meta, and save it."""
-    access_token = os.getenv("META_PAGE_ACCESS_TOKEN")
-    database_password = os.getenv("META_TEST_DB_PASSWORD")
-    if not access_token or not database_password:
-        raise HTTPException(
-            status_code=500,
-            detail="Webhook server configuration is incomplete",
-        )
-
+async def receive_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
     try:
         payload = await request.json()
     except ValueError as error:
@@ -586,46 +580,61 @@ async def receive_webhook(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
 
     events = _webhook_lead_events(payload)
-    if not events:
+    from backend.facebook_webhook import handle_facebook_feed_comments
+    comment_count = handle_facebook_feed_comments(payload, background_tasks)
+
+    if not events and not comment_count:
         return {"received": True, "processed": 0}
 
     processed = 0
-    for leadgen_id, webhook_page_id, webhook_form_id in events:
-        logger.info("Meta lead webhook received: leadgen_id=%s", leadgen_id)
-        try:
-            if not leadgen_id:
-                logger.warning("Meta webhook event is missing leadgen_id")
-                continue
-            lead = get_lead_by_id(leadgen_id, access_token)
-            page_id = webhook_page_id or str(lead.get("page_id", ""))
-            lead_data = normalize_lead(
-                {**lead, "form_id": webhook_form_id or lead.get("form_id")},
-                page_id,
-                webhook_form_id,
-            )
-            logger.info(
-                "Meta lead retrieved: leadgen_id=%s form_id=%s",
-                leadgen_id,
-                webhook_form_id,
-            )
-            crm_inserted = save_crm_lead_with_password(
-                lead_data,
-                database_password,
-            )
-            logger.info(
-                "CRM lead %s: leadgen_id=%s",
-                "saved" if crm_inserted else "already existed",
-                leadgen_id,
-            )
-            processed += 1
-        except Exception as error:
-            logger.exception("Meta lead webhook processing failed: %s", error)
+    if events:
+        access_token = os.getenv("META_PAGE_ACCESS_TOKEN")
+        database_password = os.getenv("META_TEST_DB_PASSWORD")
+        if not access_token or not database_password:
             raise HTTPException(
-                status_code=502,
-                detail="Unable to retrieve or save Meta lead",
-            ) from error
+                status_code=500,
+                detail="Webhook server configuration is incomplete",
+            )
 
-    return {"received": True, "processed": processed}
+        for leadgen_id, webhook_page_id, webhook_form_id in events:
+            logger.info("Meta lead webhook received: leadgen_id=%s", leadgen_id)
+            try:
+                if not leadgen_id:
+                    logger.warning("Meta webhook event is missing leadgen_id")
+                    continue
+                lead = get_lead_by_id(leadgen_id, access_token)
+                page_id = webhook_page_id or str(lead.get("page_id", ""))
+                lead_data = normalize_lead(
+                    {**lead, "form_id": webhook_form_id or lead.get("form_id")},
+                    page_id,
+                    webhook_form_id,
+                )
+                logger.info(
+                    "Meta lead retrieved: leadgen_id=%s form_id=%s",
+                    leadgen_id,
+                    webhook_form_id,
+                )
+                crm_inserted = save_crm_lead_with_password(
+                    lead_data,
+                    database_password,
+                )
+                logger.info(
+                    "CRM lead %s: leadgen_id=%s",
+                    "saved" if crm_inserted else "already existed",
+                    leadgen_id,
+                )
+                processed += 1
+            except Exception as error:
+                logger.exception("Meta lead webhook processing failed: %s", error)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Unable to retrieve or save Meta lead",
+                ) from error
+
+    result = {"received": True, "processed": processed}
+    if comment_count:
+        result["comment_events"] = comment_count
+    return result
 
 
 def print_lead(lead: dict[str, Any]) -> None:

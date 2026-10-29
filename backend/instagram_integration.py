@@ -262,7 +262,11 @@ def _exchange_token(
             "Meta did not return an Instagram Professional account")
     scopes = short_token_data.get(
         "permissions",
-        "instagram_business_basic,instagram_business_manage_comments",
+        (
+            "instagram_business_basic,"
+            "instagram_business_manage_comments,"
+            "instagram_business_content_publish"
+        ),
     )
     if isinstance(scopes, list):
         scopes = ",".join(str(scope) for scope in scopes)
@@ -302,7 +306,7 @@ def instagram_connection_status(
             "SELECT social_account_id, platform, external_account_id, "
             "username, account_type, token_expires_at, granted_scopes, status "
             "FROM public.social_accounts WHERE connected_by = :admin_id "
-            "AND status = 1 ORDER BY social_account_id"
+            "AND platform = 'Instagram' AND status = 1 ORDER BY social_account_id"
         ), {"admin_id": user["user_id"]}).mappings().all()
     return {
         "connected": bool(rows),
@@ -349,7 +353,8 @@ def start_instagram_connection(
             "response_type": "code",
             "scope": (
                 "instagram_business_basic,"
-                "instagram_business_manage_comments"
+                "instagram_business_manage_comments,"
+                "instagram_business_content_publish"
             ),
             "state": state,
         })

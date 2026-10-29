@@ -20,6 +20,79 @@
   opacity: 0.65;
 }
 
+.facebookPageBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  padding: 0.85rem 1.1rem;
+  border: 1px solid #dce4de;
+  border-radius: 8px;
+  background: #fcfdfc;
+  box-shadow: 0 2px 8px rgba(35, 52, 42, 0.03);
+}
+
+.facebookPageSelector {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.selectorLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: #26342d;
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+
+.facebookBadgeIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 50%;
+  background: #1877f2;
+  color: #fff;
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.selectorDropdown {
+  min-width: 18rem;
+  min-height: 2.35rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid #c7d2ca;
+  border-radius: 6px;
+  background: #fff;
+  color: #203028;
+  font: inherit;
+  font-size: 0.84rem;
+}
+
+.selectorDropdown:focus {
+  border-color: #1877f2;
+  outline: 3px solid rgba(24, 119, 242, 0.15);
+}
+
+.selectedPagePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 6px;
+  background: #eef5ff;
+  border: 1px solid #d2e4fc;
+  color: #155cb8;
+  font-size: 0.8rem;
+}
+
 .form {
   padding: 1.25rem;
   border: 1px solid #e0e7e1;

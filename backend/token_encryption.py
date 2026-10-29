@@ -2,7 +2,7 @@
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from backend.config import instagram_token_encryption_key
+from backend.config import facebook_token_encryption_key, instagram_token_encryption_key
 
 
 def _fernet() -> Fernet:
@@ -30,3 +30,31 @@ def decrypt_integration_token(encrypted_token: str) -> str:
     except (InvalidToken, ValueError, UnicodeEncodeError) as error:
         raise RuntimeError(
             "Stored Instagram token cannot be decrypted") from error
+
+
+def _facebook_fernet() -> Fernet:
+    key = facebook_token_encryption_key().encode("ascii")
+    try:
+        return Fernet(key)
+    except (ValueError, UnicodeEncodeError) as error:
+        raise RuntimeError(
+            "Facebook token encryption key must be a valid Fernet key"
+        ) from error
+
+
+def validate_facebook_token_encryption_configuration() -> None:
+    _facebook_fernet()
+
+
+def encrypt_facebook_token(token: str) -> str:
+    return _facebook_fernet().encrypt(token.encode("utf-8")).decode("ascii")
+
+
+def decrypt_facebook_token(encrypted_token: str) -> str:
+    try:
+        decrypted = _facebook_fernet().decrypt(encrypted_token.encode("ascii"))
+        return decrypted.decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeEncodeError) as error:
+        raise RuntimeError(
+            "Stored Facebook token cannot be decrypted") from error
+

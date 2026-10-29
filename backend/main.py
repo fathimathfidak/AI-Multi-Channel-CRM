@@ -30,7 +30,13 @@ from backend.instagram_integration import (
     callback_router as instagram_callback_router,
     InstagramOAuthCallbackRedactionMiddleware,
 )
+from backend.facebook_integration import (
+    admin_router as facebook_admin_router,
+    callback_router as facebook_callback_router,
+    FacebookOAuthCallbackRedactionMiddleware,
+)
 from backend.instagram_webhook import router as instagram_webhook_router
+from backend.facebook_webhook import router as facebook_webhook_router
 from backend.business_managers import router as business_managers_router
 from backend.sales_persons import router as sales_persons_router
 from backend.sales import router as sales_router
@@ -58,6 +64,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(InstagramOAuthCallbackRedactionMiddleware)
+app.add_middleware(FacebookOAuthCallbackRedactionMiddleware)
 
 
 class LoginRequest(BaseModel):
@@ -179,7 +186,10 @@ app.include_router(product_categories_router)
 app.include_router(social_media_posts_router)
 app.include_router(instagram_admin_router)
 app.include_router(instagram_callback_router)
+app.include_router(facebook_admin_router)
+app.include_router(facebook_callback_router)
 app.include_router(instagram_webhook_router)
+app.include_router(facebook_webhook_router)
 app.include_router(sales_router)
 app.include_router(settings_router)
 app.include_router(staff_router)

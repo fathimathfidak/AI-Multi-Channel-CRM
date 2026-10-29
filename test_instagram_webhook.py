@@ -1,0 +1,413 @@
+from datetime import datetime, timezone
+from importlib import import_module
+from fastapi.testclient import TestClient
+
+import backend.instagram_webhook as webhook
+import backend.main as main
+
+
+class Result:
+    def __init__(self, rows=None, row=None, rowcount=0, scalar=None):
+        self.rows = rows or []
+        self.row = row
+        self.rowcount = rowcount
+        self._scalar = scalar
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self.rows
+
+    def first(self):
+        return self.row
+
+    def scalar_one_or_none(self):
+        return self._scalar
+
+
+class WebhookConnection:
+    def __init__(self):
+        self.processed = {}
+        self.posts = {
+            "med-1": {
+                "product_name": "Toyota Fortuner",
+                "selling_price": "45000",
+            }
+        }
+        self.accounts = {
+            "acc-1": {
+                "social_account_id": 1,
+                "external_account_id": "acc-1",
+                "username": "official_dealer",
+                "access_token_encrypted": "test-token",
+                "token_expires_at": datetime.now(timezone.utc),
+                "granted_scopes": "instagram_business_manage_comments",
+            }
+        }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, statement, parameters=None):
+        sql = str(statement)
+        values = parameters or {}
+
+        if "INSERT INTO public.instagram_processed_comments" in sql:
+            comment_id = values["comment_id"]
+            if "'self'" in sql:
+                status = "self"
+            elif "'processing'" in sql:
+                status = "processing"
+            else:
+                status = values.get("status", "processing")
+            if "DO NOTHING" in sql and comment_id in self.processed:
+                return Result(rowcount=0, scalar=None)
+            self.processed[comment_id] = status
+            return Result(rowcount=1, scalar=comment_id)
+
+        if "UPDATE public.instagram_processed_comments" in sql:
+            comment_id = values["comment_id"]
+            if "'self'" in sql:
+                status = "self"
+            elif "'sent'" in sql:
+                status = "sent"
+            elif "'failed'" in sql:
+                status = "failed"
+            elif "'skipped'" in sql:
+                status = "skipped"
+            else:
+                status = values.get("status", "processed")
+            self.processed[comment_id] = status
+            return Result(rowcount=1)
+
+        if "SELECT p.product_name, p.selling_price" in sql:
+            media_id = values["media_id"]
+            product = self.posts.get(media_id)
+            return Result(row=product)
+
+        if "SELECT social_account_id, external_account_id" in sql:
+            account_id = values["external_account_id"]
+            account = self.accounts.get(account_id)
+            return Result(row=account)
+
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+
+class WebhookEngine:
+    def __init__(self):
+        self.connection = WebhookConnection()
+
+    def connect(self):
+        return self.connection
+
+    def begin(self):
+        return self.connection
+
+
+def _webhook_payload(comment_id, text, from_id, from_username, media_id="med-1", account_id="acc-1"):
+    return {
+        "entry": [
+            {
+                "id": account_id,
+                "changes": [
+                    {
+                        "field": "comments",
+                        "value": {
+                            "id": comment_id,
+                            "text": text,
+                            "media": {"id": media_id},
+                            "from": {"id": from_id, "username": from_username},
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def _mock_response(payload, ok=True, status_code=200):
+    class MockResponse:
+        def __init__(self):
+            self.ok = ok
+            self.status_code = status_code
+
+        def json(self):
+            return payload
+
+    return MockResponse()
+
+
+def setup_function():
+    main.app.dependency_overrides.clear()
+
+
+def teardown_function():
+    main.app.dependency_overrides.clear()
+
+
+def test_customer_comment_generates_and_sends_single_reply(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda product, price, message: f"The price of {product} is {price}",
+    )
+
+    def mock_post(url, data=None, timeout=None):
+        requests_sent.append({"url": url, "data": data})
+        return _mock_response({"id": "rep-101"})
+
+    monkeypatch.setattr(webhook.requests, "post", mock_post)
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="comm-1",
+        text="How much is this vehicle?",
+        from_id="user-123",
+        from_username="prospective_buyer",
+    )
+
+    result = client.post("/instagram/webhook", json=payload)
+
+    assert result.status_code == 200
+    assert result.json() == {"received": True, "comment_events": 1}
+    assert len(requests_sent) == 1
+    assert "comm-1/replies" in requests_sent[0]["url"]
+    assert requests_sent[0]["data"]["message"] == "The price of Toyota Fortuner is 45000"
+    assert engine.connection.processed["comm-1"] == "sent"
+    assert engine.connection.processed["rep-101"] == "self"
+
+
+def test_duplicate_customer_comment_is_skipped(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda product, price, message: "Reply",
+    )
+
+    def mock_post(url, data=None, timeout=None):
+        requests_sent.append({"url": url, "data": data})
+        return _mock_response({"id": "rep-102"})
+
+    monkeypatch.setattr(webhook.requests, "post", mock_post)
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="comm-2",
+        text="Price please",
+        from_id="user-123",
+        from_username="prospective_buyer",
+    )
+
+    first_result = client.post("/instagram/webhook", json=payload)
+    second_result = client.post("/instagram/webhook", json=payload)
+
+    assert first_result.status_code == 200
+    assert second_result.status_code == 200
+    assert len(requests_sent) == 1
+
+
+def test_self_authored_comment_by_id_is_skipped(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+    ai_calls = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda *args: ai_calls.append(args) or "Reply",
+    )
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *args, **kwargs: requests_sent.append(True) or _mock_response({"id": "rep-999"}),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="self-comm-1",
+        text="Automated reply text",
+        from_id="acc-1",
+        from_username="official_dealer",
+    )
+
+    result = client.post("/instagram/webhook", json=payload)
+
+    assert result.status_code == 200
+    assert result.json() == {"received": True, "comment_events": 1}
+    assert len(requests_sent) == 0
+    assert len(ai_calls) == 0
+    assert engine.connection.processed["self-comm-1"] == "self"
+
+
+def test_self_authored_comment_by_username_is_skipped(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+    ai_calls = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda *args: ai_calls.append(args) or "Reply",
+    )
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *args, **kwargs: requests_sent.append(True) or _mock_response({"id": "rep-999"}),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="self-comm-2",
+        text="Automated reply text",
+        from_id="different-scoped-id",
+        from_username="official_dealer",
+    )
+
+    result = client.post("/instagram/webhook", json=payload)
+
+    assert result.status_code == 200
+    assert len(requests_sent) == 0
+    assert len(ai_calls) == 0
+    assert engine.connection.processed["self-comm-2"] == "self"
+
+
+def test_webhook_verification(monkeypatch):
+    monkeypatch.setenv("META_WEBHOOK_VERIFY_TOKEN", "verify-secret-123")
+    client = TestClient(main.app)
+
+    valid = client.get(
+        "/instagram/webhook",
+        params={
+            "hub.mode": "subscribe",
+            "hub.verify_token": "verify-secret-123",
+            "hub.challenge": "11223344",
+        },
+    )
+
+    invalid = client.get(
+        "/instagram/webhook",
+        params={
+            "hub.mode": "subscribe",
+            "hub.verify_token": "wrong-secret",
+            "hub.challenge": "11223344",
+        },
+    )
+
+    assert valid.status_code == 200
+    assert valid.text == "11223344"
+    assert invalid.status_code == 403
+
+
+def test_ai_failure_records_failed_status(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+
+    def raise_ai_error(*_args):
+        raise RuntimeError("Ollama connection timed out")
+
+    monkeypatch.setattr(webhook, "generate_product_reply", raise_ai_error)
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *args, **kwargs: requests_sent.append(True) or _mock_response({"id": "rep-999"}),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="fail-comm-1",
+        text="What is the price?",
+        from_id="buyer-1",
+        from_username="buyer_one",
+    )
+
+    result = client.post("/instagram/webhook", json=payload)
+
+    assert result.status_code == 200
+    assert result.json() == {"received": True, "comment_events": 1}
+    assert len(requests_sent) == 0
+    assert engine.connection.processed["fail-comm-1"] == "failed"
+
+
+def test_meta_reply_failure_records_failed_status(monkeypatch):
+    engine = WebhookEngine()
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda *args: "Vehicle price is 45000",
+    )
+
+    def raise_meta_error(*_args, **_kwargs):
+        raise webhook.requests.RequestException("Meta API timeout")
+
+    monkeypatch.setattr(webhook.requests, "post", raise_meta_error)
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="fail-comm-2",
+        text="What is the price?",
+        from_id="buyer-2",
+        from_username="buyer_two",
+    )
+
+    result = client.post("/instagram/webhook", json=payload)
+
+    assert result.status_code == 200
+    assert result.json() == {"received": True, "comment_events": 1}
+    assert engine.connection.processed["fail-comm-2"] == "failed"
+
+
+def test_migration_create_instagram_processed_comments(monkeypatch):
+    migration = import_module(
+        "backend.alembic.versions.20261023_15_create_instagram_processed_comments"
+    )
+    calls = []
+
+    class Operations:
+        def __getattr__(self, name):
+            def record(*args, **kwargs):
+                calls.append((name, args, kwargs))
+            return record
+
+    monkeypatch.setattr(migration, "op", Operations())
+
+    migration.upgrade()
+    create_table = next(call for call in calls if call[0] == "create_table")
+    assert create_table[1][0] == "instagram_processed_comments"
+    assert create_table[2]["schema"] == "public"
+
+    columns = {col.name: col for col in create_table[1][1:]}
+    assert "comment_id" in columns
+    assert columns["comment_id"].primary_key is True
+    assert "status" in columns
+    assert columns["status"].nullable is False
+
+    migration.downgrade()
+    drop_table = next(call for call in calls if call[0] == "drop_table")
+    assert drop_table[1][0] == "instagram_processed_comments"
+    assert drop_table[2]["schema"] == "public"
