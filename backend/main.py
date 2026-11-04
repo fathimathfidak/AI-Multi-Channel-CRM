@@ -50,7 +50,7 @@ from backend.whatsapp_import import router as whatsapp_import_router
 from backend.whatsapp_webhook import router as whatsapp_webhook_router
 from backend.company_reports import router as company_reports_router
 from backend.admin_dashboard import router as admin_dashboard_router
-
+from backend.routers.google_reviews import router as google_router
 from test_meta_lead import app as webhook_app
 
 
@@ -201,7 +201,7 @@ app.include_router(whatsapp_import_router)
 app.include_router(whatsapp_webhook_router)
 app.include_router(company_reports_router)
 app.include_router(admin_dashboard_router)
-
+app.include_router(google_router)
 
 @app.get("/health")
 def health() -> dict[str, str]:

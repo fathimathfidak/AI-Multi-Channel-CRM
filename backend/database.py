@@ -14,6 +14,8 @@ from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.config import database_url
+from sqlalchemy import DateTime, Float
+from datetime import datetime
 
 
 class Base(DeclarativeBase):
@@ -181,4 +183,31 @@ follow_up_purpose_table = Table(
     metadata,
     Column("follow_up_purpose_id", Integer, primary_key=True),
     Column("name", String),
+)
+
+google_business_accounts_table = Table(
+    "google_business_accounts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.user_id"), unique=True, nullable=False),
+    Column("access_token", Text, nullable=False),
+    Column("refresh_token", Text, nullable=True),
+    Column("account_id", String, nullable=True),
+    Column("location_id", String, nullable=True),
+    Column("location_name", String, nullable=True),
+    Column("updated_at", DateTime, default=datetime.utcnow),
+)
+
+google_reviews_table = Table(
+    "google_reviews",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.user_id"), nullable=False),
+    Column("review_id", String, unique=True, nullable=False),
+    Column("reviewer_name", String, nullable=False),
+    Column("reviewer_photo_url", Text, nullable=True),
+    Column("star_rating", Float, nullable=False),
+    Column("comment", Text, nullable=True),
+    Column("review_created_at", DateTime, nullable=True),
+    Column("synced_at", DateTime, default=datetime.utcnow),
 )
