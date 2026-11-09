@@ -1,17 +1,63 @@
-"""Receive WhatsApp messages and connect them to CRM leads."""
+"""Receive WhatsApp messages, connect them to CRM leads, and reply once."""
 
-from datetime import datetime, timezone
+import asyncio
+import hashlib
+import hmac
+import json
+import re
+from datetime import datetime, timedelta, timezone
+import logging
 import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 import psycopg
+import requests
 
+from backend.config import (
+    meta_app_secret,
+    whatsapp_initial_auto_reply_enabled,
+    whatsapp_webhook_verify_token,
+)
 from backend.lead_assignment import assign_lead_and_notify
+from backend.lead_phone_identity import (
+    find_lead_by_canonical_phone,
+    lock_canonical_phone,
+)
+from backend.whatsapp_provider import confirmed_provider_message_id
+from backend.whatsapp_phone import (
+    canonicalize_webhook_sender,
+    mask_phone,
+)
 
 
 router = APIRouter(prefix="/webhooks/whatsapp", tags=["whatsapp-webhook"])
+logger = logging.getLogger(__name__)
+COMMON_AUTOMATIC_REPLY = (
+    "Hi! 😊 Thank you for your interest in our services. "
+    "How can I help you with your requirements?"
+)
+OUTGOING_MESSAGE_MARKER = "[[crm-sales-person-outgoing-v1]]"
+WHATSAPP_REQUEST_TIMEOUT_SECONDS = 15
+META_TIMESTAMP_MAX_FUTURE_SKEW = timedelta(minutes=5)
+META_SIGNATURE_PATTERN = re.compile(r"sha256=[0-9a-f]{64}")
+
+
+def _is_valid_meta_signature(
+    body: bytes,
+    signature: str | None,
+    app_secret: str,
+) -> bool:
+    if signature is None or META_SIGNATURE_PATTERN.fullmatch(signature) is None:
+        return False
+
+    expected_signature = "sha256=" + hmac.new(
+        app_secret.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected_signature, signature)
 
 
 def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -38,6 +84,12 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
 
             contacts = value.get("contacts", [])
+            metadata = value.get("metadata", {})
+            business_phone = (
+                metadata.get("display_phone_number")
+                if isinstance(metadata, dict)
+                else None
+            )
             contacts_by_wa_id = {
                 contact.get("wa_id"): contact
                 for contact in contacts
@@ -53,6 +105,7 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 text = message.get("text")
                 events.append({
                     "sender": sender,
+                    "business_phone": business_phone,
                     "message_id": message.get("id"),
                     "message_type": message.get("type"),
                     "text": text.get("body") if isinstance(text, dict) else None,
@@ -67,26 +120,64 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _canonical_sender(value: Any) -> str | None:
-    """Return complete international digits without a leading plus sign."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if value.startswith("+"):
-        value = value[1:]
-    if not value.isdigit() or not 11 <= len(value) <= 15:
-        return None
-    return value
+    """Return E.164 digits for existing WhatsApp evidence columns."""
+    canonical_phone = canonicalize_webhook_sender(value)
+    return canonical_phone[1:] if canonical_phone is not None else None
 
 
 def _message_datetime(timestamp: Any) -> datetime | None:
     """Convert a WhatsApp epoch timestamp to a UTC-naive database value."""
-    if timestamp is None:
+    parsed = _provider_message_datetime(timestamp)
+    return parsed.replace(tzinfo=None) if parsed is not None else None
+
+
+def _message_received_at(timestamp: Any) -> datetime:
+    """Preserve the legacy field without treating invalid time as provider time."""
+    return _provider_message_datetime(timestamp) or _utc_now()
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _provider_message_datetime(
+    timestamp: Any,
+    *,
+    now: datetime | None = None,
+) -> datetime | None:
+    """Parse and bound Meta's integer Unix-seconds event timestamp."""
+    if isinstance(timestamp, bool):
+        return None
+    if isinstance(timestamp, int):
+        if timestamp < 0:
+            return None
+        epoch_seconds = timestamp
+    elif isinstance(timestamp, str) and re.fullmatch(r"[0-9]{1,20}", timestamp):
+        epoch_seconds = int(timestamp)
+    else:
         return None
     try:
-        parsed = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
-    except (TypeError, ValueError, OverflowError, OSError):
+        event_at = datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
         return None
-    return parsed.replace(tzinfo=None)
+    current_time = now or datetime.now(timezone.utc)
+    if event_at > current_time + META_TIMESTAMP_MAX_FUTURE_SKEW:
+        return None
+    return event_at
+
+
+def _is_within_customer_service_window(
+    message_at: datetime | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Fail closed unless the provider event time is within the last 24 hours."""
+    if message_at is None or message_at.tzinfo is None:
+        return False
+    current_time = now or _utc_now()
+    if current_time.tzinfo is None:
+        return False
+    return current_time - timedelta(hours=24) < message_at <= current_time
 
 
 def _database_connection() -> psycopg.Connection:
@@ -99,19 +190,13 @@ def _database_connection() -> psycopg.Connection:
     )
 
 
-def _find_lead(cursor: Any, phone: str) -> int | None:
-    cursor.execute(
-        """
-        SELECT lead_id
-        FROM public.leads
-        WHERE regexp_replace(trim(phone), '^\\+', '') = %(phone)s
-        ORDER BY lead_id
-        LIMIT 1
-        """,
-        {"phone": phone},
-    )
-    row = cursor.fetchone()
-    return int(row[0]) if row is not None else None
+def _find_lead(cursor: Any, canonical_phone: str) -> tuple[str, int | None, tuple[int, ...]]:
+    match = find_lead_by_canonical_phone(cursor, canonical_phone)
+    return match.status, match.lead_id, match.candidate_ids
+
+
+def _lock_phone_identity(cursor: Any, canonical_phone: str) -> None:
+    lock_canonical_phone(cursor, canonical_phone)
 
 
 def _active_sales_person(cursor: Any, lead_id: int) -> int | None:
@@ -133,7 +218,11 @@ def _active_sales_person(cursor: Any, lead_id: int) -> int | None:
     return int(row[0]) if row is not None else None
 
 
-def _create_lead(cursor: Any, event: dict[str, Any], phone: str) -> int:
+def _create_lead(
+    cursor: Any,
+    event: dict[str, Any],
+    canonical_phone: str,
+) -> int | None:
     cursor.execute(
         """
         SELECT market_source_id
@@ -150,23 +239,49 @@ def _create_lead(cursor: Any, event: dict[str, Any], phone: str) -> int:
     cursor.execute(
         """
         INSERT INTO public.leads
-            (name, phone, source, message, market_source_id,
+            (name, phone, canonical_phone, source, message, market_source_id,
              created_at, updated_at)
-        VALUES (%(name)s, %(phone)s, 'WhatsApp', %(message)s,
+        VALUES (%(name)s, %(phone)s, %(canonical_phone)s, 'WhatsApp', %(message)s,
                 %(market_source_id)s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT (canonical_phone)
+            WHERE canonical_phone IS NOT NULL DO NOTHING
         RETURNING lead_id
         """,
         {
             "name": event.get("profile_name"),
-            "phone": phone,
+            "phone": canonical_phone,
+            "canonical_phone": canonical_phone,
             "message": event.get("text"),
             "market_source_id": source[0],
         },
     )
     row = cursor.fetchone()
     if row is None:
-        raise RuntimeError("WhatsApp lead creation failed")
+        return None
     return int(row[0])
+
+
+def _resolve_or_create_lead(
+    cursor: Any,
+    event: dict[str, Any],
+    canonical_phone: str,
+) -> tuple[str, int | None, bool, tuple[int, ...]]:
+    _lock_phone_identity(cursor, canonical_phone)
+    outcome, lead_id, candidate_ids = _find_lead(cursor, canonical_phone)
+    if outcome != "not_found":
+        return outcome, lead_id, False, candidate_ids
+
+    lead_id = _create_lead(cursor, event, canonical_phone)
+    if lead_id is not None:
+        return "created", lead_id, True, (lead_id,)
+
+    outcome, lead_id, candidate_ids = _find_lead(cursor, canonical_phone)
+    return (
+        outcome if outcome != "not_found" else "ambiguous",
+        lead_id,
+        False,
+        candidate_ids,
+    )
 
 
 def _insert_message(
@@ -192,27 +307,700 @@ def _insert_message(
     )
 
 
-def _process_event(cursor: Any, event: dict[str, Any]) -> bool:
+def _claim_incoming_message(
+    cursor: Any,
+    message_id: str,
+    received_at: datetime,
+    provider_event_at: datetime | None,
+    *,
+    sender_e164: str,
+    message_type: str,
+    message_text: str | None,
+) -> bool:
+    cursor.execute(
+        """
+        SELECT public.record_verified_whatsapp_inbound(
+            %(message_id)s,
+            %(sender_e164)s,
+            %(message_type)s,
+            %(message_text)s,
+            %(received_at)s,
+            %(provider_event_at)s
+        )
+        """,
+        {
+            "message_id": message_id,
+            "sender_e164": sender_e164,
+            "message_type": message_type,
+            "message_text": message_text,
+            "received_at": received_at,
+            "provider_event_at": provider_event_at,
+        },
+    )
+    result = cursor.fetchone()
+    if result is not None and result[0] is True:
+        return True
+
+    cursor.execute(
+        """
+        SELECT sender_e164, provider_message_id, message_type,
+               message_content_sha256, provider_event_at
+        FROM public.whatsapp_processed_messages
+        WHERE message_id = %(message_id)s
+          AND direction = 'inbound'
+          AND signature_verified IS TRUE
+        """,
+        {"message_id": message_id},
+    )
+    existing = cursor.fetchone()
+    expected_hash = (
+        hashlib.sha256(message_text.encode("utf-8")).hexdigest()
+        if message_text is not None else None
+    )
+    if existing is not None and (
+        existing[0] != sender_e164
+        or existing[1] != message_id
+        or existing[2] != message_type
+        or existing[3] != expected_hash
+        or existing[4] != provider_event_at
+    ):
+        logger.warning(
+            "Conflicting duplicate verified WhatsApp event ignored"
+        )
+    return False
+
+
+def _is_customer_opt_out(
+    cursor: Any,
+    message_type: Any,
+    message_text: Any,
+) -> bool:
+    cursor.execute(
+        """
+        SELECT public.is_whatsapp_opt_out_message(
+            %(message_type)s,
+            %(message_text)s
+        )
+        """,
+        {
+            "message_type": message_type,
+            "message_text": (
+                message_text if isinstance(message_text, str) else None
+            ),
+        },
+    )
+    result = cursor.fetchone()
+    return result is not None and result[0] is True
+
+
+def _fallback_message_dedupe_id(event: dict[str, Any]) -> str | None:
+    """Fingerprint an ID-less webhook only when it has a stable event time."""
+    received_at = _message_datetime(event.get("timestamp"))
+    if received_at is None:
+        return None
+
+    fingerprint_fields = {
+        "sender": _canonical_sender(event.get("sender")),
+        "business_phone": _canonical_sender(event.get("business_phone")),
+        "message_type": event.get("message_type"),
+        "text": event.get("text"),
+        "timestamp": received_at.isoformat(),
+    }
+    canonical = json.dumps(
+        fingerprint_fields,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"crm:whatsapp-event-fingerprint:{fingerprint}"
+
+
+def _cancel_customer_followups(
+    cursor: Any,
+    lead_id: int,
+    provider_event_at: datetime | None,
+) -> None:
+    cursor.execute(
+        """
+        WITH cancelled_sequences AS (
+            UPDATE public.whatsapp_customer_followup_sequences
+            SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+            WHERE lead_id = %(lead_id)s
+              AND status = 'active'
+              AND (
+                    %(provider_event_at)s IS NULL
+                    OR COALESCE(trigger_received_at, started_at)
+                        <= %(provider_event_at)s
+              )
+            RETURNING sequence_id
+        )
+        UPDATE public.whatsapp_customer_followup_stages AS stage
+        SET status = 'cancelled',
+            reason = CASE
+                WHEN %(provider_event_at)s IS NULL
+                    THEN 'unknown_inbound_event_time'
+                ELSE 'customer_replied'
+            END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE stage.sequence_id IN (
+            SELECT sequence_id FROM cancelled_sequences
+        )
+          AND stage.status IN ('pending', 'processing')
+        """,
+        {"lead_id": lead_id, "provider_event_at": provider_event_at},
+    )
+
+
+def _claim_common_reply(
+    cursor: Any,
+    lead_id: int,
+    sales_person_id: int,
+    message_id: str,
+) -> bool:
+    cursor.execute(
+        """
+        INSERT INTO public.whatsapp_common_auto_replies
+            (lead_id, inbound_message_id, sales_person_id,
+             send_tracking_enabled, status)
+        VALUES (%(lead_id)s, %(message_id)s, %(sales_person_id)s,
+                true, 'processing')
+        ON CONFLICT DO NOTHING
+        RETURNING lead_id
+        """,
+        {
+            "lead_id": lead_id,
+            "sales_person_id": sales_person_id,
+            "message_id": message_id,
+        },
+    )
+    return cursor.fetchone() is not None
+
+
+def _mark_common_reply_send_started(lead_id: int) -> bool:
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE public.whatsapp_common_auto_replies
+                SET send_started_at = clock_timestamp(),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE lead_id = %(lead_id)s
+                  AND status = 'processing'
+                  AND send_tracking_enabled IS TRUE
+                  AND send_started_at IS NULL
+                RETURNING lead_id
+                """,
+                {"lead_id": lead_id},
+            )
+            claimed = cursor.fetchone() is not None
+        connection.commit()
+        return claimed
+
+
+def _record_unreconciled_common_reply_acceptance(
+    claim: dict[str, Any],
+    provider_message_id: str,
+    accepted_at: datetime,
+) -> None:
+    """Persist confirmed provider acceptance without implying CRM completion."""
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE public.whatsapp_common_auto_replies
+                SET status = 'unknown',
+                    provider_message_id = %(provider_message_id)s,
+                    accepted_at = %(accepted_at)s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE lead_id = %(lead_id)s
+                  AND status = 'processing'
+                  AND provider_message_id IS NULL
+                  AND accepted_at IS NULL
+                RETURNING lead_id
+                """,
+                {
+                    "lead_id": claim["lead_id"],
+                    "provider_message_id": provider_message_id,
+                    "accepted_at": accepted_at,
+                },
+            )
+            cursor.fetchone()
+        connection.commit()
+
+
+def _common_reply_has_global_opt_out(claim: dict[str, Any]) -> bool:
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.whatsapp_consent_global_opt_outs
+                    WHERE lead_id = %(lead_id)s
+                      AND phone_e164 = %(phone)s
+                )
+                """,
+                {"lead_id": claim["lead_id"], "phone": claim["phone"]},
+            )
+            result = cursor.fetchone()
+            return result is not None and result[0] is True
+
+
+def _common_reply_has_staff_revocation(claim: dict[str, Any]) -> bool:
+    """Block an initial auto-reply while any campaign revocation is unresolved."""
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.whatsapp_consent_events AS revoked
+                    WHERE revoked.lead_id = %(lead_id)s
+                      AND revoked.phone_e164 = %(phone)s
+                      AND revoked.event_type = 'revoked'
+                      AND revoked.source_type = 'staff_revoke'
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.whatsapp_consent_events AS renewed
+                          WHERE renewed.lead_id = revoked.lead_id
+                            AND renewed.campaign_id = revoked.campaign_id
+                            AND renewed.phone_e164 = revoked.phone_e164
+                            AND renewed.event_type = 'granted'
+                            AND renewed.source_type =
+                                'customer_consent_form'
+                            AND (renewed.event_at, renewed.event_id) >
+                                (revoked.event_at, revoked.event_id)
+                      )
+                )
+                """,
+                {"lead_id": claim["lead_id"], "phone": claim["phone"]},
+            )
+            result = cursor.fetchone()
+            return result is not None and result[0] is True
+
+
+def _process_event(
+    cursor: Any,
+    event: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
     phone = _canonical_sender(event.get("sender"))
     if phone is None:
-        return False
+        logger.info(
+            "Ignoring WhatsApp inbound with invalid sender phone (%s)",
+            mask_phone(event.get("sender")),
+        )
+        return False, None
+    canonical_phone = f"+{phone}"
 
-    lead_id = _find_lead(cursor, phone)
-    if lead_id is None:
-        lead_id = _create_lead(cursor, event, phone)
+    business_phone = _canonical_sender(event.get("business_phone"))
+    if business_phone is not None and phone == business_phone:
+        return False, None
+
+    provider_message_at = _provider_message_datetime(event.get("timestamp"))
+    received_at = _message_received_at(event.get("timestamp"))
+    raw_message_id = event.get("message_id")
+    message_id = (
+        raw_message_id
+        if isinstance(raw_message_id, str)
+        and 1 <= len(raw_message_id) <= 512
+        and all(
+            character.isascii()
+            and (character.isalnum() or character in "._:-")
+            for character in raw_message_id
+        )
+        else None
+    )
+    dedupe_id = message_id or _fallback_message_dedupe_id(event)
+    message_type = (
+        event.get("message_type")
+        if isinstance(event.get("message_type"), str)
+        else "unknown"
+    )
+    message_text = (
+        event.get("text") if isinstance(event.get("text"), str) else None
+    )
+    is_customer_opt_out = (
+        message_id is not None
+        and _is_customer_opt_out(cursor, message_type, message_text)
+    )
+    if dedupe_id is not None:
+        if message_id is not None:
+            claimed = _claim_incoming_message(
+                cursor,
+                message_id,
+                received_at,
+                provider_message_at,
+                sender_e164=phone,
+                message_type=message_type,
+                message_text=message_text,
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO public.whatsapp_processed_messages
+                    (message_id, received_at)
+                VALUES (%(message_id)s, %(received_at)s)
+                ON CONFLICT (message_id) DO NOTHING
+                RETURNING message_id
+                """,
+                {"message_id": dedupe_id, "received_at": received_at},
+            )
+            claimed = cursor.fetchone() is not None
+        if not claimed:
+            return False, None
+    elif provider_message_at is None:
+        logger.warning(
+            "Verified WhatsApp event without a usable ID or event time "
+            "could not be deduplicated"
+        )
+
+    resolution, lead_id, created, candidate_ids = _resolve_or_create_lead(
+        cursor,
+        event,
+        canonical_phone,
+    )
+    if resolution == "ambiguous" or lead_id is None:
+        logger.warning(
+            "WhatsApp inbound sender identity is ambiguous; event left "
+            "unlinked (%s)",
+            mask_phone(canonical_phone),
+        )
+        for candidate_lead_id in candidate_ids:
+            _cancel_customer_followups(
+                cursor,
+                candidate_lead_id,
+                provider_message_at,
+            )
+        return True, None
+    if created:
         sales_person_id = assign_lead_and_notify(cursor, lead_id)
     else:
         sales_person_id = _active_sales_person(cursor, lead_id)
 
+    cursor.execute(
+        """
+        SELECT lead_id
+        FROM public.leads
+        WHERE lead_id = %(lead_id)s
+        FOR UPDATE
+        """,
+        {"lead_id": lead_id},
+    )
     _insert_message(cursor, event, lead_id, sales_person_id)
-    return True
+    _cancel_customer_followups(cursor, lead_id, provider_message_at)
+    if dedupe_id is not None:
+        cursor.execute(
+            """
+            SELECT public.link_verified_whatsapp_message(
+                %(message_id)s, %(lead_id)s
+            )
+            """,
+            {"lead_id": lead_id, "message_id": dedupe_id},
+        )
+        cursor.fetchone()
+
+    if is_customer_opt_out:
+        cursor.execute(
+            """
+            SELECT public.record_whatsapp_customer_stop(%(message_id)s)
+            """,
+            {"message_id": message_id},
+        )
+        cursor.fetchone()
+
+    if (
+        sales_person_id is None
+        or message_id is None
+        or is_customer_opt_out
+        or not _is_within_customer_service_window(provider_message_at)
+    ):
+        return True, None
+
+    if not whatsapp_initial_auto_reply_enabled():
+        return True, None
+
+    if not _claim_common_reply(cursor, lead_id, sales_person_id, message_id):
+        return True, None
+
+    return True, {
+        "lead_id": lead_id,
+        "sales_person_id": sales_person_id,
+        "phone": phone,
+        "message_id": message_id,
+        "customer_message_at": provider_message_at,
+    }
+
+
+def _set_common_reply_status(lead_id: int, status: str) -> None:
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE public.whatsapp_common_auto_replies
+                SET status = %(status)s, updated_at = CURRENT_TIMESTAMP
+                WHERE lead_id = %(lead_id)s
+                  AND status = 'processing'
+                """,
+                {"lead_id": lead_id, "status": status},
+            )
+        connection.commit()
+
+
+def _store_common_reply(
+    claim: dict[str, Any],
+    provider_message_id: str,
+    accepted_at: datetime,
+) -> None:
+    message_datetime = accepted_at.replace(tzinfo=None)
+    with _database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT lead_id
+                FROM public.leads
+                WHERE lead_id = %(lead_id)s
+                FOR UPDATE
+                """,
+                {"lead_id": claim["lead_id"]},
+            )
+            cursor.execute(
+                """
+                SELECT received_at
+                FROM public.whatsapp_processed_messages
+                WHERE message_id = %(message_id)s
+                  AND lead_id = %(lead_id)s
+                  AND direction = 'inbound'
+                  AND signature_verified IS TRUE
+                  AND sender_e164 = %(phone)s
+                """,
+                {
+                    "message_id": claim["message_id"],
+                    "lead_id": claim["lead_id"],
+                    "phone": claim["phone"],
+                },
+            )
+            inbound = cursor.fetchone()
+            if inbound is None or inbound[0] is None:
+                raise RuntimeError(
+                    "Initial reply is missing its verified inbound event"
+                )
+            cursor.execute(
+                """
+                INSERT INTO public.lead_messages
+                    (messages, message_datetime, message_lead_id,
+                     message_sales_person_id)
+                VALUES (%(messages)s, %(message_datetime)s, %(lead_id)s,
+                        %(sales_person_id)s)
+                """,
+                {
+                    "messages": (
+                        f"{OUTGOING_MESSAGE_MARKER}{COMMON_AUTOMATIC_REPLY}"
+                    ),
+                    "message_datetime": message_datetime,
+                    "lead_id": claim["lead_id"],
+                    "sales_person_id": claim["sales_person_id"],
+                },
+            )
+            cursor.execute(
+                """
+                UPDATE public.whatsapp_common_auto_replies
+                SET status = 'replied',
+                    provider_message_id = %(provider_message_id)s,
+                    accepted_at = %(accepted_at)s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE lead_id = %(lead_id)s
+                  AND status = 'processing'
+                RETURNING lead_id
+                """,
+                {
+                    "lead_id": claim["lead_id"],
+                    "provider_message_id": provider_message_id,
+                    "accepted_at": accepted_at,
+                },
+            )
+            if cursor.fetchone() is None:
+                raise RuntimeError(
+                    "Confirmed automatic reply claim is no longer processing"
+                )
+        connection.commit()
+
+
+async def _send_common_reply(claim: dict[str, Any]) -> None:
+    if not whatsapp_initial_auto_reply_enabled():
+        _set_common_reply_status(claim["lead_id"], "failed")
+        return
+
+    if await asyncio.to_thread(_common_reply_has_staff_revocation, claim):
+        _set_common_reply_status(claim["lead_id"], "failed")
+        logger.info(
+            "WhatsApp common automatic reply suppressed by unresolved "
+            "staff revocation (lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
+
+    if await asyncio.to_thread(_common_reply_has_global_opt_out, claim):
+        _set_common_reply_status(claim["lead_id"], "failed")
+        logger.info(
+            "WhatsApp common automatic reply suppressed by customer opt-out "
+            "(lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
+
+    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
+    if not phone_number_id or not access_token:
+        logger.error(
+            "WhatsApp common automatic reply is not configured "
+            "(lead_id=%s)",
+            claim["lead_id"],
+        )
+        _set_common_reply_status(claim["lead_id"], "failed")
+        return
+
+    if not whatsapp_initial_auto_reply_enabled():
+        _set_common_reply_status(claim["lead_id"], "failed")
+        return
+
+    try:
+        send_started = await asyncio.to_thread(
+            _mark_common_reply_send_started,
+            claim["lead_id"],
+        )
+    except psycopg.Error as error:
+        logger.error(
+            "WhatsApp common automatic reply was not sent because its "
+            "attempt could not be recorded (lead_id=%s, error_type=%s)",
+            claim["lead_id"],
+            type(error).__name__,
+        )
+        return
+    if not send_started:
+        logger.warning(
+            "WhatsApp common automatic reply was not sent because its claim "
+            "was no longer eligible (lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
+
+    if await asyncio.to_thread(_common_reply_has_staff_revocation, claim):
+        _set_common_reply_status(claim["lead_id"], "failed")
+        logger.info(
+            "WhatsApp common automatic reply suppressed by staff revocation "
+            "before send (lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
+
+    if not whatsapp_initial_auto_reply_enabled():
+        _set_common_reply_status(claim["lead_id"], "failed")
+        return
+
+    customer_message_at = claim.get("customer_message_at")
+    if not _is_within_customer_service_window(customer_message_at):
+        _set_common_reply_status(claim["lead_id"], "failed")
+        logger.info(
+            "WhatsApp common automatic reply suppressed outside customer "
+            "service window (lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
+
+    api_version = os.getenv("WHATSAPP_GRAPH_API_VERSION", "v23.0")
+    try:
+        response = await asyncio.to_thread(
+            requests.post,
+            f"https://graph.facebook.com/{api_version}/"
+            f"{phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": claim["phone"],
+                "type": "text",
+                "text": {
+                    "preview_url": False,
+                    "body": COMMON_AUTOMATIC_REPLY,
+                },
+            },
+            timeout=WHATSAPP_REQUEST_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as error:
+        logger.error(
+            "WhatsApp common automatic reply outcome is unknown "
+            "(lead_id=%s, error_type=%s)",
+            claim["lead_id"],
+            type(error).__name__,
+        )
+        _set_common_reply_status(claim["lead_id"], "unknown")
+        return
+
+    if not response.ok:
+        logger.error(
+            "WhatsApp rejected common automatic reply (lead_id=%s)",
+            claim["lead_id"],
+        )
+        _set_common_reply_status(claim["lead_id"], "failed")
+        return
+
+    provider_message_id = confirmed_provider_message_id(response)
+    if provider_message_id is None:
+        logger.error(
+            "WhatsApp common automatic reply confirmation was unusable "
+            "(lead_id=%s)",
+            claim["lead_id"],
+        )
+        _set_common_reply_status(claim["lead_id"], "unknown")
+        return
+
+    accepted_at = datetime.now(timezone.utc)
+    try:
+        await asyncio.to_thread(
+            _store_common_reply,
+            claim,
+            provider_message_id,
+            accepted_at,
+        )
+    except (psycopg.Error, RuntimeError) as error:
+        try:
+            await asyncio.to_thread(
+                _record_unreconciled_common_reply_acceptance,
+                claim,
+                provider_message_id,
+                accepted_at,
+            )
+        except (psycopg.Error, RuntimeError) as reconciliation_error:
+            logger.error(
+                "Confirmed WhatsApp reply acceptance could not be recorded "
+                "(lead_id=%s, error_type=%s)",
+                claim["lead_id"],
+                type(reconciliation_error).__name__,
+            )
+        logger.error(
+            "WhatsApp reply was accepted but CRM persistence is incomplete; "
+            "automatic resend is blocked "
+            "(lead_id=%s, error_type=%s)",
+            claim["lead_id"],
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save confirmed WhatsApp reply",
+        ) from error
+    logger.info(
+        "WhatsApp common automatic reply confirmed (lead_id=%s)",
+        claim["lead_id"],
+    )
 
 
 @router.get("")
 def verify_whatsapp_webhook(request: Request) -> PlainTextResponse:
     """Verify a WhatsApp webhook subscription with the configured token."""
     query = request.query_params
-    expected_token = os.getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN")
+    expected_token = whatsapp_webhook_verify_token()
     challenge = query.get("hub.challenge")
     if (
         query.get("hub.mode") == "subscribe"
@@ -231,7 +1019,23 @@ def verify_whatsapp_webhook(request: Request) -> PlainTextResponse:
 async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
     """Process WhatsApp messages atomically without changing assignments."""
     try:
-        payload = await request.json()
+        app_secret = meta_app_secret()
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp webhook signature verification is not configured",
+        ) from error
+
+    body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+    if not _is_valid_meta_signature(body, signature, app_secret):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid WhatsApp webhook signature",
+        )
+
+    try:
+        payload = json.loads(body)
     except ValueError as error:
         raise HTTPException(
             status_code=400, detail="Invalid WhatsApp webhook JSON payload"
@@ -247,12 +1051,17 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
     if not events:
         return {"received": True, "message_events": 0, "messages": []}
 
+    reply_claims: list[dict[str, Any]] = []
     try:
         with _database_connection() as connection:
             try:
                 with connection.cursor() as cursor:
-                    stored = sum(_process_event(cursor, event)
-                                 for event in events)
+                    stored = 0
+                    for event in events:
+                        processed, reply_claim = _process_event(cursor, event)
+                        stored += int(processed)
+                        if reply_claim is not None:
+                            reply_claims.append(reply_claim)
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -263,9 +1072,19 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
             detail="Unable to process WhatsApp message",
         ) from error
 
+    for claim in reply_claims:
+        await _send_common_reply(claim)
+
     return {
         "received": True,
         "message_events": len(events),
         "stored_messages": stored,
-        "messages": events,
+        "messages": [
+            {
+                key: value
+                for key, value in event.items()
+                if key != "business_phone"
+            }
+            for event in events
+        ],
     }

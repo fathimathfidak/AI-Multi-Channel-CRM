@@ -16,6 +16,11 @@ import uvicorn
 from dotenv import load_dotenv
 
 from backend.lead_assignment import assign_lead_and_notify
+from backend.lead_phone_identity import (
+    classify_lead_phone_rows,
+    lock_canonical_phone,
+)
+from backend.whatsapp_phone import canonicalize_phone
 
 
 load_dotenv()
@@ -381,27 +386,33 @@ def save_crm_lead_with_password(
     def nullable(value: str | None) -> str | None:
         return None if value in (None, "Not provided") else value
 
+    canonical_phone = canonicalize_phone(nullable(lead_data.get("phone")))
+    phone = canonical_phone
+
     insert_sql = """
         INSERT INTO public.leads
             (
-                name, email, phone, source, message, campaign_id, location,
-                priority_id, market_source_id, meta_leadgen_id,
+                name, email, phone, canonical_phone, source, message,
+                campaign_id, location, priority_id, market_source_id,
+                meta_leadgen_id,
                 created_at, updated_at
             )
         SELECT
-            %(name)s, %(email)s, %(phone)s, 'Meta Ads', %(message)s,
+            %(name)s, %(email)s, %(phone)s, %(canonical_phone)s,
+            'Meta Ads', %(message)s,
             %(campaign_id)s,
             %(location)s, NULL, market_source_id, %(meta_leadgen_id)s,
             %(created_at)s, %(updated_at)s
         FROM public.market_sources
         WHERE name = 'Meta Ads'
-        ON CONFLICT (meta_leadgen_id) DO NOTHING
+        ON CONFLICT DO NOTHING
         RETURNING lead_id
     """
     values = {
         "name": nullable(lead_data.get("name")),
         "email": nullable(lead_data.get("email")),
-        "phone": nullable(lead_data.get("phone")),
+        "phone": phone,
+        "canonical_phone": canonical_phone,
         "message": nullable(lead_data.get("enquiry")),
         "campaign_id": nullable(lead_data.get("campaign_id")),
         "location": nullable(lead_data.get("location")),
@@ -419,6 +430,26 @@ def save_crm_lead_with_password(
         ) as connection:
             try:
                 with connection.cursor() as cursor:
+                    if canonical_phone is not None:
+                        lock_canonical_phone(cursor, canonical_phone)
+                        cursor.execute(
+                            """
+                            SELECT lead_id, phone, canonical_phone
+                            FROM public.leads
+                            """
+                        )
+                        match = classify_lead_phone_rows(
+                            cursor.fetchall(),
+                            canonical_phone,
+                        )
+                        if match.status != "not_found":
+                            logger.warning(
+                                "Meta lead with a duplicate or unresolved "
+                                "phone identity was not imported "
+                                "(leadgen_id=%s)",
+                                lead_data["leadgen_id"],
+                            )
+                            return False
                     cursor.execute(insert_sql, values)
                     if cursor.rowcount != 1:
                         return False

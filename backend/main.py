@@ -41,13 +41,19 @@ from backend.business_managers import router as business_managers_router
 from backend.sales_persons import router as sales_persons_router
 from backend.sales import router as sales_router
 from backend.settings import router as settings_router
-from backend.staff import router as staff_router
+from backend.staff import (
+    manual_send_admin_router,
+    router as staff_router,
+)
 from backend.tasks import router as tasks_router
 from backend.business_manager_tasks import router as business_manager_tasks_router
-from backend.business_manager_follow_ups import router as business_manager_follow_ups_router
+from backend.business_manager_dashboard import (
+    router as business_manager_dashboard_router,
+)
 from backend.sales_person_tasks import router as sales_person_tasks_router
 from backend.whatsapp_import import router as whatsapp_import_router
 from backend.whatsapp_webhook import router as whatsapp_webhook_router
+from backend.whatsapp_consent import router as whatsapp_consent_router
 from backend.company_reports import router as company_reports_router
 from backend.admin_dashboard import router as admin_dashboard_router
 from backend.routers.google_reviews import router as google_router
@@ -193,12 +199,14 @@ app.include_router(facebook_webhook_router)
 app.include_router(sales_router)
 app.include_router(settings_router)
 app.include_router(staff_router)
+app.include_router(manual_send_admin_router)
 app.include_router(tasks_router)
 app.include_router(business_manager_tasks_router)
-app.include_router(business_manager_follow_ups_router)
+app.include_router(business_manager_dashboard_router)
 app.include_router(sales_person_tasks_router)
 app.include_router(whatsapp_import_router)
 app.include_router(whatsapp_webhook_router)
+app.include_router(whatsapp_consent_router)
 app.include_router(company_reports_router)
 app.include_router(admin_dashboard_router)
 app.include_router(google_router)

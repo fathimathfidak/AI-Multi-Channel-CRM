@@ -1,7 +1,9 @@
 """SQLAlchemy engine setup; no tables are declared or created here."""
 
 from sqlalchemy import (
+    BigInteger,
     Column,
+    DateTime,
     ForeignKey,
     Integer,
     MetaData,
@@ -112,12 +114,29 @@ notification_table = Table(
     Column("task_id", Integer, ForeignKey("tasks.task_id"), nullable=True),
     Column("follow_up_id", Integer, ForeignKey(
         "follow_ups.follow_id"), nullable=True),
+    Column("assignment_reminder_id", BigInteger, ForeignKey(
+        "lead_assignment_reminders.reminder_id"), nullable=True),
     Column("created_datetime"),
     Column("title", String),
     Column("message", Text),
     Column("type", Integer),
     Column("is_read"),
     Column("read_at"),
+)
+assignment_reminders_table = Table(
+    "lead_assignment_reminders",
+    metadata,
+    Column("reminder_id", BigInteger, primary_key=True),
+    Column("assignment_id", Integer, ForeignKey(
+        "lead_assignments.id"), nullable=False),
+    Column("lead_id", Integer, ForeignKey("leads.lead_id"), nullable=False),
+    Column("sales_person_id", Integer, ForeignKey(
+        "users.user_id"), nullable=False),
+    Column("stage_key", Text, nullable=False),
+    Column("due_at", DateTime, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("created_at", DateTime, nullable=False),
+    Column("delivered_at", DateTime),
 )
 notification_types_table = Table(
     "notification_types",
@@ -139,6 +158,7 @@ leads_table = Table(
     Column("name", String),
     Column("email", String),
     Column("phone", String),
+    Column("canonical_phone", String(16)),
     Column("source", String),
     Column("message", Text),
     Column("campaign_id", String),

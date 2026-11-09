@@ -75,6 +75,8 @@ class AssignmentCursor:
             if self.fail_notification:
                 raise RuntimeError("notification insert failed")
             self.records.append(("notification", params))
+        elif "INSERT INTO public.lead_assignment_reminders" in query:
+            self.records.append(("reminder_schedule", params))
         elif "UPDATE public.notification_table" in query:
             update_values = params
             for index, (kind, stored_params) in enumerate(self.records):
@@ -290,6 +292,8 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
     monkeypatch,
 ):
     reset_assignment_sequence_state()
+    monkeypatch.setenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "1440")
+    monkeypatch.setenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", "2880")
     records = []
     connection = AssignmentConnection(1, records)
     monkeypatch.setattr(module.psycopg, "connect",
@@ -332,6 +336,22 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
     assert "'New Lead Assigned'" in notification_sql
     assert "You have 1 new lead assigned to you." in notification_sql
     assert "FALSE" in notification_sql
+    reminder_schedule = next(
+        params for kind, params in records if kind == "reminder_schedule"
+    )
+    reminder_sql = next(
+        query for query, _params in connection.cursor_instance.queries
+        if "INSERT INTO public.lead_assignment_reminders" in query
+    )
+    assert reminder_schedule == {
+        "assignment_id": 1,
+        "call_minutes": 1440,
+        "message_minutes": 2880,
+    }
+    assert "assignment.assigned_at" in reminder_sql
+    assert "'call'" in reminder_sql
+    assert "'email_message'" in reminder_sql
+    assert "ON CONFLICT (assignment_id, stage_key) DO NOTHING" in reminder_sql
     assert connection.commits == 1
 
 

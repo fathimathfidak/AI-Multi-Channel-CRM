@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
+import WhatsAppConsentRequest from "../../components/WhatsAppConsentRequest";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const pageSize = 50;
@@ -23,6 +25,7 @@ type LeadMessage = {
   message: string;
   message_datetime: string;
   is_outgoing: boolean;
+  sender: "You" | "Lead";
 };
 
 function formatDate(value: string) {
@@ -39,6 +42,8 @@ function formatDate(value: string) {
 }
 
 export default function SalesPersonMessages() {
+  const searchParams = useSearchParams();
+  const requestedLeadId = searchParams.get("lead_id");
   const [leads, setLeads] = useState<Lead[] | null>(null);
   const [leadsError, setLeadsError] = useState("");
   const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
@@ -118,23 +123,61 @@ export default function SalesPersonMessages() {
   }, []);
 
   useEffect(() => {
+    if (!leads || !requestedLeadId) return;
+    const leadId = Number(requestedLeadId);
+    if (!Number.isInteger(leadId) || !leads.some((lead) => lead.lead_id === leadId)) {
+      return;
+    }
+    selectedLeadIdRef.current = leadId;
+    setSelectedLeadId(leadId);
+  }, [leads, requestedLeadId]);
+
+  useEffect(() => {
     if (selectedLeadId === null) return;
     let ignore = false;
-    setMessages(null);
+    let hasLoadedMessages = false;
+    let requestInFlight = false;
     setMessagesError("");
-    fetch(`${apiUrl}/staff/sales-person/leads/${selectedLeadId}/messages`, {
-      headers: { Authorization: `Bearer ${sessionStorage.getItem("access_token")}` },
-    })
-      .then(async (response) => {
+    const loadMessages = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch(
+          `${apiUrl}/staff/sales-person/leads/${selectedLeadId}/messages`,
+          {
+            headers: {
+              Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+            },
+          },
+        );
         if (!response.ok) throw new Error();
         const data = (await response.json()) as { messages: LeadMessage[] };
-        if (!ignore) setMessages(data.messages);
-      })
-      .catch(() => {
-        if (!ignore) setMessagesError("Messages for this lead could not be loaded.");
-      });
+        if (!ignore) {
+          setMessages(data.messages);
+          setMessagesError("");
+          hasLoadedMessages = true;
+        }
+      } catch {
+        if (!ignore) {
+          if (!hasLoadedMessages) {
+            setMessagesError("Messages for this lead could not be loaded.");
+          }
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    void loadMessages();
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadMessages();
+    }, 5000);
+    const refreshOnFocus = () => void loadMessages();
+    window.addEventListener("focus", refreshOnFocus);
     return () => {
       ignore = true;
+      window.clearInterval(refreshInterval);
+      window.removeEventListener("focus", refreshOnFocus);
     };
   }, [selectedLeadId]);
 
@@ -197,6 +240,10 @@ export default function SalesPersonMessages() {
                   <span>{selectedLead.phone || "Phone unavailable"}</span>
                 </span>
               </div>
+              <WhatsAppConsentRequest
+                key={selectedLead.lead_id}
+                leadId={selectedLead.lead_id}
+              />
               {messages === null && !messagesError ? (
                 <div className="staff-chat-empty">Loading messages...</div>
               ) : messagesError ? (
@@ -219,6 +266,7 @@ export default function SalesPersonMessages() {
                       className={`staff-message-entry${item.is_outgoing ? " is-outgoing" : ""}`}
                       key={`${item.message_datetime}-${index}`}
                     >
+                      <span className="staff-message-sender">{item.sender}</span>
                       <p>{item.message}</p>
                       <time dateTime={item.message_datetime}>{formatDate(item.message_datetime)}</time>
                     </article>

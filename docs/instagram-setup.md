@@ -21,6 +21,14 @@ Set these server-side values before starting the backend:
 - `INSTAGRAM_TOKEN_ENCRYPTION_KEY`: Fernet key used to encrypt stored account tokens.
 - `FRONTEND_BASE_URL`: CRM frontend origin used for the post-OAuth redirect, default `http://localhost:3000`.
 
+Instagram webhook POST notifications must include Meta's
+`X-Hub-Signature-256` header. The backend validates its SHA-256 HMAC against
+the exact raw request body using this Instagram app's `META_APP_SECRET` before
+parsing or processing events. Keep that secret configured in the backend;
+requests fail closed if it is missing or the signature is invalid. The
+`META_WEBHOOK_VERIFY_TOKEN` remains the separate value used only for the GET
+subscription verification challenge.
+
 Generate an encryption key in a trusted environment and transfer it to the backend secret store; do not commit it:
 
 ```powershell
@@ -31,7 +39,9 @@ Keep the key stable and backed up securely. Changing it without re-encrypting st
 
 ## Database And Migration
 
-Apply the repository Alembic migrations through revision `20261003_13_add_instagram_connections` using the normal deployment migration procedure. Do not apply this migration from the application process.
+Apply the repository Alembic migrations through revision `20261026_15_create_instagram_processed_comments` using the normal deployment migration procedure. This forward-only migration creates or reconciles `public.instagram_processed_comments` to use `comment_id TEXT PRIMARY KEY`, `status`, `created_at`, and `updated_at`, with statuses `processing`, `replied`, `failed`, `skipped`, and `unknown`. It preserves existing rows and changes legacy `sent` statuses to `replied` because the previous webhook wrote `sent` only after Meta's response passed its success check. Unexpected status values stop the migration for manual review. Do not apply migrations from the application process.
+
+The webhook marks successful replies `replied`. If Meta's reply request times out, it marks the outcome `unknown`; duplicate deliveries will not automatically send another reply because Meta may already have accepted the first request.
 
 ## Admin Connection
 

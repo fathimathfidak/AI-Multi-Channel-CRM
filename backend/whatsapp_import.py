@@ -10,6 +10,11 @@ import psycopg
 
 from backend.auth import admin_user
 from backend.lead_assignment import assign_lead_and_notify
+from backend.lead_phone_identity import (
+    classify_lead_phone_rows,
+    lock_canonical_phone,
+)
+from backend.whatsapp_phone import canonicalize_phone
 
 
 router = APIRouter(prefix="/admin/whatsapp", tags=["whatsapp-import"])
@@ -26,7 +31,7 @@ def _validate_lead(lead: WhatsAppLeadImport) -> dict[str, str]:
     lead_id = lead.lead_id.strip()
     full_name = lead.full_name.strip()
     email = lead.email.strip().lower()
-    phone = lead.phone.strip()
+    phone = lead.phone
     if not lead_id or not full_name or not email or not phone:
         raise HTTPException(
             status_code=422,
@@ -34,13 +39,15 @@ def _validate_lead(lead: WhatsAppLeadImport) -> dict[str, str]:
         )
     if "@" not in email or email.startswith("@") or email.endswith("@"):
         raise HTTPException(status_code=422, detail="Invalid email address")
-    if not any(character.isdigit() for character in phone):
+    canonical_phone = canonicalize_phone(phone)
+    if canonical_phone is None:
         raise HTTPException(status_code=422, detail="Invalid phone number")
     return {
         "lead_id": lead_id,
         "full_name": full_name,
         "email": email,
-        "phone": phone,
+        "phone": canonical_phone,
+        "canonical_phone": canonical_phone,
     }
 
 
@@ -62,6 +69,26 @@ def import_whatsapp_lead(
         ) as connection:
             try:
                 with connection.cursor() as cursor:
+                    lock_canonical_phone(cursor, values["canonical_phone"])
+                    cursor.execute(
+                        """
+                        SELECT lead_id, phone, canonical_phone
+                        FROM public.leads
+                        """
+                    )
+                    match = classify_lead_phone_rows(
+                        cursor.fetchall(),
+                        values["canonical_phone"],
+                    )
+                    if match.status != "not_found":
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Phone number already belongs to another "
+                                "lead or matches unresolved legacy data."
+                            ),
+                        )
+
                     cursor.execute(
                         """
                         SELECT lead_id
@@ -94,9 +121,11 @@ def import_whatsapp_lead(
                     cursor.execute(
                         """
                         INSERT INTO public.leads
-                            (name, email, phone, source, market_source_id,
+                            (name, email, phone, canonical_phone, source,
+                             market_source_id,
                              meta_leadgen_id, created_at, updated_at)
-                        VALUES (%(name)s, %(email)s, %(phone)s, 'WhatsApp',
+                        VALUES (%(name)s, %(email)s, %(phone)s,
+                                %(canonical_phone)s, 'WhatsApp',
                                 %(market_source_id)s, %(meta_leadgen_id)s,
                                 %(created_at)s, %(updated_at)s)
                         RETURNING lead_id
@@ -105,6 +134,7 @@ def import_whatsapp_lead(
                             "name": values["full_name"],
                             "email": values["email"],
                             "phone": values["phone"],
+                            "canonical_phone": values["canonical_phone"],
                             "market_source_id": source[0],
                             "meta_leadgen_id": values["lead_id"],
                             "created_at": now,

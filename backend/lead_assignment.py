@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from backend.config import assignment_reminder_intervals
+
 
 class LeadAssignmentError(RuntimeError):
     """Raised when a newly inserted lead cannot be assigned."""
@@ -91,6 +93,31 @@ def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
         {
             "sales_person_id": sales_person_id,
             "lead_id": lead_id,
+        },
+    )
+
+    call_minutes, message_minutes = assignment_reminder_intervals()
+    cursor.execute(
+        """
+        INSERT INTO public.lead_assignment_reminders
+            (assignment_id, lead_id, sales_person_id, stage_key, due_at)
+        SELECT assignment.id, assignment.lead_id, assignment.user_id,
+               stage.stage_key,
+               assignment.assigned_at
+                   + stage.offset_minutes * INTERVAL '1 minute'
+        FROM public.lead_assignments AS assignment
+        CROSS JOIN (
+            VALUES
+                ('call', %(call_minutes)s::integer),
+                ('email_message', %(message_minutes)s::integer)
+        ) AS stage(stage_key, offset_minutes)
+        WHERE assignment.id = %(assignment_id)s
+        ON CONFLICT (assignment_id, stage_key) DO NOTHING
+        """,
+        {
+            "assignment_id": assignment_id,
+            "call_minutes": call_minutes,
+            "message_minutes": message_minutes,
         },
     )
 

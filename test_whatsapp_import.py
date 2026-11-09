@@ -11,9 +11,10 @@ ADMIN = {"user_id": 10, "user_type_id": 1, "status": 1}
 
 
 class Cursor:
-    def __init__(self, duplicate=None, source_id=7):
+    def __init__(self, duplicate=None, source_id=7, existing_phone_rows=None):
         self.duplicate = duplicate
         self.source_id = source_id
+        self.existing_phone_rows = list(existing_phone_rows or [])
         self.insert_values = None
         self.records = []
         self.result = None
@@ -27,7 +28,12 @@ class Cursor:
         return False
 
     def execute(self, query, params=None):
-        if "WHERE meta_leadgen_id" in query:
+        if (
+            "SELECT lead_id, phone, canonical_phone" in query
+            and "FROM public.leads" in query
+        ):
+            self.rows = self.existing_phone_rows
+        elif "WHERE meta_leadgen_id" in query:
             self.result = (self.duplicate,) if self.duplicate else None
             self.has_result = True
         elif "SELECT market_source_id" in query:
@@ -71,8 +77,12 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, duplicate=None, source_id=7):
-        self.cursor_instance = Cursor(duplicate, source_id)
+    def __init__(self, duplicate=None, source_id=7, existing_phone_rows=None):
+        self.cursor_instance = Cursor(
+            duplicate,
+            source_id,
+            existing_phone_rows,
+        )
         self.commits = 0
         self.rollbacks = 0
 
@@ -96,8 +106,11 @@ def teardown_function():
     main.app.dependency_overrides.clear()
 
 
-def client_with_admin(monkeypatch, duplicate=None):
-    connection = Connection(duplicate=duplicate)
+def client_with_admin(monkeypatch, duplicate=None, existing_phone_rows=None):
+    connection = Connection(
+        duplicate=duplicate,
+        existing_phone_rows=existing_phone_rows,
+    )
     monkeypatch.setattr(
         whatsapp_import.psycopg,
         "connect",
@@ -112,7 +125,7 @@ def payload(**overrides):
         "lead_id": "TEST123",
         "full_name": "Sajila Test",
         "email": "sajilaanil@gmail.com",
-        "phone": "9995146157",
+        "phone": "+14155552671",
     }
     data.update(overrides)
     return data
@@ -128,7 +141,8 @@ def test_valid_import_inserts_whatsapp_lead(monkeypatch):
     values = connection.cursor_instance.insert_values
     assert values["name"] == "Sajila Test"
     assert values["email"] == "sajilaanil@gmail.com"
-    assert values["phone"] == "9995146157"
+    assert values["phone"] == "+14155552671"
+    assert values["canonical_phone"] == "+14155552671"
     assert values["market_source_id"] == 7
     assert values["meta_leadgen_id"] == "TEST123"
     assert connection.commits == 1
@@ -145,6 +159,35 @@ def test_missing_required_field_is_rejected(monkeypatch):
 
     assert response.status_code == 422
     assert "required" in response.json()["detail"]
+
+
+def test_local_phone_import_is_rejected(monkeypatch):
+    client, connection = client_with_admin(monkeypatch)
+
+    response = client.post(
+        "/admin/whatsapp/import",
+        json=payload(phone="4155552671"),
+    )
+
+    assert response.status_code == 422
+    assert connection.cursor_instance.insert_values is None
+
+
+def test_import_rejects_existing_canonical_phone(monkeypatch):
+    client, connection = client_with_admin(
+        monkeypatch,
+        existing_phone_rows=[
+            (42, "+14155552671", "+14155552671"),
+        ],
+    )
+
+    response = client.post(
+        "/admin/whatsapp/import",
+        json=payload(phone="+1 415 555 2671"),
+    )
+
+    assert response.status_code == 409
+    assert connection.cursor_instance.insert_values is None
 
 
 def test_invalid_json_is_rejected(monkeypatch):

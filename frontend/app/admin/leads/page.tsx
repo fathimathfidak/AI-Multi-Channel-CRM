@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import WhatsAppConsentRequest from "../../components/WhatsAppConsentRequest";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const pageSize = 50;
@@ -260,6 +261,7 @@ export default function AdminLeads() {
                   <td className="lead-actions">
                     <button className="table-action" type="button" onClick={() => openEditor(lead)}>Edit</button>
                     <button className="table-action table-action-danger" type="button" onClick={() => deleteLead(lead)}>Delete</button>
+                    <WhatsAppConsentRequest leadId={lead.lead_id} />
                   </td>
                 </tr>
               ))}
