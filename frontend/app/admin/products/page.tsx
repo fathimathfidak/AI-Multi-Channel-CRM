@@ -25,16 +25,164 @@ type ProductCategory = {
   title: string;
 };
 
+type FacebookAccount = {
+  social_account_id: number;
+  platform: string;
+  external_account_id_masked: string;
+  username: string;
+  account_type: string | null;
+  status: number;
+};
+
 export default function AdminProducts() {
   const [products, setProducts] = useState<Product[] | null>(null);
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState("");
+  const [facebookAccounts, setFacebookAccounts] = useState<FacebookAccount[]>([]);
+  const [selectedFacebookAccountId, setSelectedFacebookAccountId] = useState<number | null>(null);
+  const [isLoadingFacebookAccounts, setIsLoadingFacebookAccounts] = useState(false);
   const [error, setError] = useState("");
   const [formError, setFormError] = useState("");
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [isLoadingProduct, setIsLoadingProduct] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [publishingId, setPublishingId] = useState<number | null>(null);
+  const [publishingInstagramId, setPublishingInstagramId] = useState<number | null>(null);
+
+  async function loadFacebookAccounts() {
+    setIsLoadingFacebookAccounts(true);
+    try {
+      const response = await fetch(`${apiUrl}/admin/settings/integrations/facebook`, {
+        headers: {
+          Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+        },
+      });
+      if (response.ok) {
+        const data = await response.json();
+        const accounts: FacebookAccount[] = data.accounts || [];
+        setFacebookAccounts(accounts);
+        if (accounts.length > 0) {
+          const savedId =
+            typeof window !== "undefined"
+              ? localStorage.getItem("fyntric_selected_facebook_account_id")
+              : null;
+          const found = accounts.find((a) => String(a.social_account_id) === savedId);
+          if (found) {
+            setSelectedFacebookAccountId(found.social_account_id);
+          } else {
+            const autoDemo = accounts.find((a) =>
+              a.username.toLowerCase().includes("auto demo lab"),
+            );
+            if (autoDemo) {
+              setSelectedFacebookAccountId(autoDemo.social_account_id);
+            } else {
+              setSelectedFacebookAccountId(accounts[0].social_account_id);
+            }
+          }
+        }
+      }
+    } catch {
+      // Keep empty if offline
+    } finally {
+      setIsLoadingFacebookAccounts(false);
+    }
+  }
+
+  function handleFacebookAccountChange(value: string) {
+    if (!value) {
+      setSelectedFacebookAccountId(null);
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("fyntric_selected_facebook_account_id");
+      }
+    } else {
+      const id = Number(value);
+      setSelectedFacebookAccountId(id);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("fyntric_selected_facebook_account_id", String(id));
+      }
+    }
+  }
+
+  async function publishToFacebook(productId: number) {
+    if (publishingId) return;
+    setError("");
+    setNotice("");
+
+    if (facebookAccounts.length > 0 && !selectedFacebookAccountId) {
+      setError("Please select a target Facebook Page from the dropdown before publishing.");
+      return;
+    }
+
+    setPublishingId(productId);
+    try {
+      const response = await fetch(
+        `${apiUrl}/admin/products/${productId}/publish/facebook`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+          },
+          body: JSON.stringify({
+            social_account_id: selectedFacebookAccountId,
+          }),
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to publish vehicle to Facebook.");
+      }
+      const pageName = facebookAccounts.find(
+        (a) => a.social_account_id === selectedFacebookAccountId,
+      )?.username;
+      setNotice(
+        pageName
+          ? `Vehicle advertisement published to Facebook Page "${pageName}" successfully.`
+          : "Vehicle advertisement published to Facebook successfully.",
+      );
+    } catch (publishError) {
+      setError(
+        publishError instanceof Error
+          ? publishError.message
+          : "Unable to publish vehicle to Facebook.",
+      );
+    } finally {
+      setPublishingId(null);
+    }
+  }
+
+  async function publishToInstagram(productId: number) {
+    if (publishingInstagramId) return;
+    setPublishingInstagramId(productId);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(
+        `${apiUrl}/admin/products/${productId}/publish/instagram`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+          },
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to publish vehicle to Instagram.");
+      }
+      setNotice("Vehicle advertisement published to Instagram successfully.");
+    } catch (publishError) {
+      setError(
+        publishError instanceof Error
+          ? publishError.message
+          : "Unable to publish vehicle to Instagram.",
+      );
+    } finally {
+      setPublishingInstagramId(null);
+    }
+  }
 
   async function loadProducts() {
     const response = await fetch(`${apiUrl}/admin/products`, {
@@ -78,6 +226,8 @@ export default function AdminProducts() {
     loadCategories().catch(() =>
       setError("Product categories could not be loaded. Please try again."),
     );
+
+    loadFacebookAccounts().catch(() => {});
   }, []);
 
   async function createProduct(event: FormEvent<HTMLFormElement>) {
@@ -247,6 +397,48 @@ export default function AdminProducts() {
             </p>
           )}
 
+          {notice && (
+            <p className="success-message" role="status">
+              {notice}
+            </p>
+          )}
+
+          <div className={styles.facebookPageBar}>
+            <div className={styles.facebookPageSelector}>
+              <label htmlFor="facebook-page-select" className={styles.selectorLabel}>
+                <span className={styles.facebookBadgeIcon}>f</span> Target Facebook Page:
+              </label>
+              <select
+                id="facebook-page-select"
+                className={styles.selectorDropdown}
+                value={selectedFacebookAccountId !== null ? String(selectedFacebookAccountId) : ""}
+                onChange={(e) => handleFacebookAccountChange(e.target.value)}
+                disabled={isLoadingFacebookAccounts || facebookAccounts.length === 0}
+              >
+                {facebookAccounts.length === 0 ? (
+                  <option value="">No connected Facebook Pages (visit Settings &gt; Integrations)</option>
+                ) : (
+                  <>
+                    <option value="">-- Choose target Facebook Page --</option>
+                    {facebookAccounts.map((account) => (
+                      <option
+                        key={account.social_account_id}
+                        value={String(account.social_account_id)}
+                      >
+                        {account.username} ({account.account_type || "Page"} · {account.external_account_id_masked})
+                      </option>
+                    ))}
+                  </>
+                )}
+              </select>
+            </div>
+            {selectedFacebookAccountId && (
+              <span className={styles.selectedPagePill}>
+                Destination: <strong>{facebookAccounts.find((a) => a.social_account_id === selectedFacebookAccountId)?.username}</strong>
+              </span>
+            )}
+          </div>
+
           <div
             className={`leads-table-wrap ${styles.tableWrap}`}
           >
@@ -369,6 +561,41 @@ export default function AdminProducts() {
                             }
                           >
                             Delete
+                          </button>
+
+                          <button
+                            type="button"
+                            className="table-action"
+                            disabled={publishingId === product.product_id}
+                            title={
+                              facebookAccounts.find(
+                                (a) =>
+                                  a.social_account_id ===
+                                  selectedFacebookAccountId,
+                              )
+                                ? `Publish to ${facebookAccounts.find((a) => a.social_account_id === selectedFacebookAccountId)?.username}`
+                                : "Publish to Facebook (Select Page above)"
+                            }
+                            onClick={() =>
+                              publishToFacebook(product.product_id)
+                            }
+                          >
+                            {publishingId === product.product_id
+                              ? "Publishing..."
+                              : "Publish to Facebook"}
+                          </button>
+
+                          <button
+                            type="button"
+                            className="table-action"
+                            disabled={publishingInstagramId === product.product_id}
+                            onClick={() =>
+                              publishToInstagram(product.product_id)
+                            }
+                          >
+                            {publishingInstagramId === product.product_id
+                              ? "Publishing..."
+                              : "Publish to Instagram"}
                           </button>
                         </div>
                       </td>

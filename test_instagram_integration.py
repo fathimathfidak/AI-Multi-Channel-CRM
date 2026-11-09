@@ -267,7 +267,7 @@ def test_oauth_start_returns_login_url_and_stores_hashed_state(monkeypatch):
     query = parse_qs(urlparse(auth_url).query)
     raw_state = query["state"][0]
     assert query["scope"] == [
-        "instagram_business_basic,instagram_business_manage_comments"
+        "instagram_business_basic,instagram_business_manage_comments,instagram_business_content_publish"
     ]
     assert raw_state not in engine.connection.states
     assert len(engine.connection.states) == 1

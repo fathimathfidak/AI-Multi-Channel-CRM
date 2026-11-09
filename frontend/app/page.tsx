@@ -129,7 +129,23 @@ export default function Home() {
         {error && <p className="form-error" role="alert">{error}</p>}
         <button className="submit-button" type="submit" disabled={isSubmitting}>{isSubmitting ? "Signing in..." : "Sign In"}</button>
         <div className="form-divider" aria-hidden="true"><span>or</span></div>
-        <button className="google-button" type="button"><span className="google-mark">G</span>Continue with Google</button>
+        <button
+          className="google-button"
+          type="button"
+          onClick={() => {
+            const backendBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001";
+            window.location.href = `${backendBase}/api/google/login`;
+          }}
+        >
+          <span className="google-mark" aria-hidden="true">G</span>
+          Sign in with Google
+        </button>
+        <div className="google-business-notice mt-3 flex items-start gap-2.5 p-3 rounded-lg border border-amber-200/90 bg-amber-50/80 text-amber-900 text-xs shadow-xs" role="note">
+          <span className="notice-icon text-base select-none shrink-0" aria-hidden="true">💡</span>
+          <p className="notice-text m-0 leading-relaxed font-normal text-amber-950">
+            Please sign in with your official Google Business account to access your integrated workspace.
+          </p>
+        </div>
       </form>
     </main>
   );

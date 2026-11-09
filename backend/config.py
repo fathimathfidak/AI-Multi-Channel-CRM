@@ -76,6 +76,29 @@ def instagram_token_encryption_key() -> str:
     return _required_setting("INSTAGRAM_TOKEN_ENCRYPTION_KEY")
 
 
+def facebook_app_id() -> str:
+    return os.getenv("FACEBOOK_APP_ID") or _required_setting("META_APP_ID")
+
+
+def facebook_app_secret() -> str:
+    return os.getenv("FACEBOOK_APP_SECRET") or _required_setting("META_APP_SECRET")
+
+
+def facebook_config_id() -> str:
+    return _required_setting("FACEBOOK_CONFIG_ID")
+
+
+def facebook_redirect_uri() -> str:
+    return _required_setting("FACEBOOK_REDIRECT_URI")
+
+
+def facebook_token_encryption_key() -> str:
+    return (
+        os.getenv("FACEBOOK_TOKEN_ENCRYPTION_KEY")
+        or _required_setting("INSTAGRAM_TOKEN_ENCRYPTION_KEY")
+    )
+
+
 def frontend_base_url() -> str:
     return os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
 

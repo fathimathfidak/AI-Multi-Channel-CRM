@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import styles from "./page.module.css";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
@@ -156,7 +157,11 @@ export default function InstagramIntegrationPage() {
 
   return (
     <section className={`dashboard-content ${styles.page}`}>
-      <p className="eyebrow">Admin workspace / Settings</p>
+      <p className="eyebrow">Admin workspace / Settings / Integrations</p>
+      <nav className={styles.tabNav} aria-label="Integrations navigation">
+        <Link href="/admin/settings/integrations/instagram" className={styles.activeTab}>Instagram</Link>
+        <Link href="/admin/settings/integrations/facebook">Facebook</Link>
+      </nav>
       <div className={styles.header}>
         <div><h1>Instagram Integration</h1><p className={styles.intro}>Connect an Instagram Professional account and map its existing media to CRM Products.</p></div>
         <button className="submit-button" type="button" disabled={busy} onClick={connectInstagram}>

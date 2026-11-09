@@ -4,6 +4,38 @@
   gap: 1.4rem;
 }
 
+.tabNav {
+  display: flex;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+  border-bottom: 1px solid #dfe7e1;
+  padding-bottom: 0.5rem;
+}
+
+.tabNav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: 6px;
+  color: #55655d;
+  font-weight: 500;
+  text-decoration: none;
+  font-size: 0.95rem;
+  transition: all 0.15s ease;
+}
+
+.tabNav a:hover {
+  background: #f0f4f1;
+  color: #25352e;
+}
+
+.tabNav a.activeTab {
+  background: #e8f2ec;
+  color: #1b5e34;
+  font-weight: 700;
+}
+
 .header,
 .accountHeader {
   display: flex;

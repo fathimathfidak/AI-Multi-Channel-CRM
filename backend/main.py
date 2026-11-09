@@ -30,7 +30,13 @@ from backend.instagram_integration import (
     callback_router as instagram_callback_router,
     InstagramOAuthCallbackRedactionMiddleware,
 )
+from backend.facebook_integration import (
+    admin_router as facebook_admin_router,
+    callback_router as facebook_callback_router,
+    FacebookOAuthCallbackRedactionMiddleware,
+)
 from backend.instagram_webhook import router as instagram_webhook_router
+from backend.facebook_webhook import router as facebook_webhook_router
 from backend.business_managers import router as business_managers_router
 from backend.sales_persons import router as sales_persons_router
 from backend.sales import router as sales_router
@@ -44,7 +50,7 @@ from backend.whatsapp_import import router as whatsapp_import_router
 from backend.whatsapp_webhook import router as whatsapp_webhook_router
 from backend.company_reports import router as company_reports_router
 from backend.admin_dashboard import router as admin_dashboard_router
-
+from backend.routers.google_reviews import router as google_router
 from test_meta_lead import app as webhook_app
 
 
@@ -58,6 +64,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(InstagramOAuthCallbackRedactionMiddleware)
+app.add_middleware(FacebookOAuthCallbackRedactionMiddleware)
 
 
 class LoginRequest(BaseModel):
@@ -179,7 +186,10 @@ app.include_router(product_categories_router)
 app.include_router(social_media_posts_router)
 app.include_router(instagram_admin_router)
 app.include_router(instagram_callback_router)
+app.include_router(facebook_admin_router)
+app.include_router(facebook_callback_router)
 app.include_router(instagram_webhook_router)
+app.include_router(facebook_webhook_router)
 app.include_router(sales_router)
 app.include_router(settings_router)
 app.include_router(staff_router)
@@ -191,7 +201,7 @@ app.include_router(whatsapp_import_router)
 app.include_router(whatsapp_webhook_router)
 app.include_router(company_reports_router)
 app.include_router(admin_dashboard_router)
-
+app.include_router(google_router)
 
 @app.get("/health")
 def health() -> dict[str, str]:

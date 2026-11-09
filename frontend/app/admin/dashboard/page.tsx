@@ -129,6 +129,24 @@ export default function AdminDashboardPage() {
   );
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const searchParams = new URLSearchParams(window.location.search);
+      const userIdParam = searchParams.get("user_id");
+      const authParam = searchParams.get("auth");
+      const tokenParam = searchParams.get("access_token");
+
+      if (tokenParam) {
+        sessionStorage.setItem("access_token", tokenParam);
+      }
+      if (userIdParam) {
+        sessionStorage.setItem("google_business_user_id", userIdParam);
+        localStorage.setItem("google_business_user_id", userIdParam);
+      }
+      if (userIdParam || authParam || tokenParam) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    }
+
     const token = sessionStorage.getItem("access_token");
     if (!token) {
       router.replace("/");
