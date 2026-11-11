@@ -75,14 +75,27 @@ export default function SalesPersonMessages() {
           body: JSON.stringify({ message }),
         },
       );
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        const errorBody = (await response.json().catch(() => null)) as {
+          detail?: unknown;
+        } | null;
+        throw new Error(
+          typeof errorBody?.detail === "string"
+            ? errorBody.detail
+            : "Message could not be sent. Please try again.",
+        );
+      }
       const sentMessage = (await response.json()) as LeadMessage;
       if (selectedLeadIdRef.current === sendingLeadId) {
         setMessages((current) => [...(current ?? []), sentMessage]);
       }
       setDraft("");
-    } catch {
-      setSendError("Message could not be sent. Please try again.");
+    } catch (error) {
+      setSendError(
+        error instanceof Error && error.message
+          ? error.message
+          : "Message could not be sent. Please try again.",
+      );
     } finally {
       setSending(false);
     }

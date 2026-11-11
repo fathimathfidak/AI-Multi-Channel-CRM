@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import os
 from threading import Lock
 
 from fastapi.testclient import TestClient
@@ -50,9 +51,10 @@ def _fake_opt_out_classification(message_type, message_text):
 @pytest.fixture(autouse=True)
 def configure_meta_app_secret(monkeypatch):
     monkeypatch.setenv("META_APP_SECRET", TEST_META_APP_SECRET)
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "")
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "")
     monkeypatch.setenv("WHATSAPP_INITIAL_AUTO_REPLY_ENABLED", "false")
     monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", "false")
-    monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_CAMPAIGN_KEY", "")
 
 
 class FakeCursor:
@@ -87,6 +89,29 @@ class FakeCursor:
                 "params": params or {},
             }))
             self.result = (self.staff_revocation_exists,)
+        elif (
+            "WHERE phone = %(phone)s" in query
+            and "FROM public.leads" in query
+        ):
+            self.rows = []
+            for key, value in self.leads.items():
+                entries = value if isinstance(value, list) else [value]
+                for entry in entries:
+                    if isinstance(entry, tuple):
+                        lead_id, display_phone, canonical_phone = entry
+                    else:
+                        lead_id = entry
+                        display_phone = key
+                        canonical_phone = key if key.startswith("+") else None
+                    if (
+                        display_phone == params["phone"]
+                        or (
+                            isinstance(canonical_phone, str)
+                            and canonical_phone.startswith("+")
+                            and canonical_phone[1:] == params["phone"]
+                        )
+                    ):
+                        self.rows.append((lead_id,))
         elif (
             "SELECT lead_id, phone, canonical_phone" in query
             and "FROM public.leads" in query
@@ -273,8 +298,10 @@ class FakeCursor:
             lead_id = self.next_lead_id
             self.next_lead_id += 1
             self.records.append(("lead", params | {"lead_id": lead_id}))
-            self.leads[params["canonical_phone"]] = lead_id
+            self.leads[params["phone"]] = lead_id
             self.result = (lead_id,)
+        elif "UPDATE public.leads" in query:
+            self.records.append(("lead_update", params | {"sql": query}))
         elif "SELECT user_id" in query and "FROM public.users" in query:
             self.rows = [(7,), (8,)]
         elif "SELECT la.user_id" in query:
@@ -295,6 +322,7 @@ class FakeCursor:
             if self.fail_message_insert:
                 raise RuntimeError("message insert failed")
             self.records.append(("message", params))
+            self.result = (1,)
 
     def fetchone(self):
         if self.result is not None:
@@ -337,13 +365,19 @@ def payload(
     timestamp=_UNSET,
     message_id="wamid.message-1",
     business_phone=None,
+    phone_number_id=None,
+    business_account_id=None,
 ):
     if timestamp is _UNSET:
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
     value = {
         "contacts": [{
             "profile": {"name": "Test Customer"},
-            "wa_id": phone.lstrip("+"),
+            "wa_id": (
+                phone[1:]
+                if isinstance(phone, str) and phone.startswith("+")
+                else phone
+            ),
         }],
         "messages": [{
             "from": phone,
@@ -355,12 +389,19 @@ def payload(
     }
     if business_phone:
         value["metadata"] = {"display_phone_number": business_phone}
+    if phone_number_id is None:
+        phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID") or None
+    if phone_number_id:
+        value.setdefault("metadata", {})["phone_number_id"] = phone_number_id
     return {
         "object": "whatsapp_business_account",
-        "entry": [{"changes": [{
-            "field": "messages",
-            "value": value,
-        }]}],
+        "entry": [{
+            **({"id": business_account_id} if business_account_id else {}),
+            "changes": [{
+                "field": "messages",
+                "value": value,
+            }],
+        }],
     }
 
 
@@ -406,7 +447,6 @@ def install_connection(monkeypatch, cursor):
     connection = FakeConnection(cursor)
     monkeypatch.setattr(
         whatsapp_webhook, "_database_connection", lambda: connection)
-    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "")
     monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "")
     return connection
 
@@ -538,7 +578,10 @@ def test_new_number_creates_lead_assignment_notification_and_message(monkeypatch
     lead = next(params for kind, params in cursor.records if kind == "lead")
     message = next(params for kind,
                    params in cursor.records if kind == "message")
-    assert lead["phone"] == "+919876543210"
+    assert lead["phone"] == "919876543210"
+    assert lead["canonical_phone"] is None
+    assert lead["name"] == "Test Customer"
+    assert lead["source"] == "WhatsApp"
     assert lead["message"] == "Hello CRM"
     assert message["messages"] == "Hello CRM"
     assert message["message_lead_id"] == lead["lead_id"]
@@ -674,6 +717,13 @@ def test_duplicate_opt_out_delivery_is_processed_once(monkeypatch):
 def test_existing_number_reuses_lead_without_second_assignment(monkeypatch):
     cursor = FakeCursor(leads={"+919876543210": 42})
     cursor.assignments[42] = 9
+    configure_auto_reply(monkeypatch, cursor)
+    requests_sent = []
+    monkeypatch.setattr(
+        whatsapp_webhook.requests,
+        "post",
+        lambda *_args, **_kwargs: requests_sent.append(1),
+    )
     connection = install_connection(monkeypatch, cursor)
     response = signed_webhook_post(
         TestClient(main.app),
@@ -688,7 +738,174 @@ def test_existing_number_reuses_lead_without_second_assignment(monkeypatch):
     )
     assert inbound["message_lead_id"] == 42
     assert inbound["message_sales_person_id"] == 9
+    assert requests_sent == []
+    assert cursor.auto_reply_leads == set()
+    lead_update = next(
+        params for kind, params in cursor.records if kind == "lead_update"
+    )
+    assert lead_update["lead_id"] == 42
+    assert lead_update["name"] == "Test Customer"
+    assert lead_update["market_source_id"] == 4
+    assert "source = 'WhatsApp'" in lead_update["sql"]
     assert connection.commits == 1
+
+
+def test_documented_meta_callback_dispatches_whatsapp_to_crm(monkeypatch):
+    cursor = FakeCursor()
+    connection = install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        path="/webhook",
+        json_body=payload(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["stored_messages"] == 1
+    assert any(kind == "lead" for kind, _ in cursor.records)
+    assert any(kind == "message" for kind, _ in cursor.records)
+    assert connection.commits == 1
+
+
+def test_documented_meta_callback_rejects_invalid_whatsapp_signature(
+    monkeypatch,
+):
+    cursor = FakeCursor()
+    connection = install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        path="/webhook",
+        json_body=payload(),
+        signature_override="sha256=" + "0" * 64,
+    )
+
+    assert response.status_code == 401
+    assert cursor.records == []
+    assert connection.commits == 0
+
+
+def test_shared_callback_checks_raw_signature_before_json_parsing(monkeypatch):
+    cursor = FakeCursor()
+    connection = install_connection(monkeypatch, cursor)
+    body = (
+        b'{ "object" : "whatsapp_business_account", '
+        b'"entry": [invalid json'
+    )
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        path="/webhook",
+        content=body,
+        include_signature=False,
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "detail": "Invalid WhatsApp webhook signature",
+    }
+    assert cursor.records == []
+    assert connection.commits == 0
+
+
+def test_shared_callback_verifies_exact_raw_whitespace_body(monkeypatch):
+    cursor = FakeCursor()
+    connection = install_connection(monkeypatch, cursor)
+    body = json.dumps(
+        {
+            "object": "whatsapp_business_account",
+            "entry": [{
+                "changes": [{
+                    "field": "statuses",
+                    "value": {"statuses": []},
+                }],
+            }],
+        },
+        indent=2,
+    ).encode()
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        path="/webhook",
+        content=body,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["stored_messages"] == 0
+    assert cursor.records == []
+    assert connection.commits == 0
+
+
+@pytest.mark.parametrize(
+    ("signature_override", "include_signature", "reason"),
+    [
+        (None, False, "missing"),
+        ("sha256=not-a-digest", True, "malformed"),
+        ("sha256=" + "0" * 64, True, "mismatch"),
+    ],
+)
+def test_signature_rejection_logs_safe_reason_only(
+    monkeypatch,
+    caplog,
+    signature_override,
+    include_signature,
+    reason,
+):
+    cursor = FakeCursor()
+    install_connection(monkeypatch, cursor)
+    customer_message = payload()
+    body = json.dumps(customer_message, separators=(",", ":")).encode()
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        path="/webhook",
+        content=body,
+        signature_override=signature_override,
+        include_signature=include_signature,
+    )
+
+    assert response.status_code == 401
+    assert f"reason={reason}" in caplog.text
+    assert TEST_META_APP_SECRET not in caplog.text
+    assert customer_message["entry"][0]["changes"][0]["value"]["messages"][0][
+        "text"
+    ]["body"] not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("configured_name", "configured_value", "event_kwargs"),
+    [
+        (
+            "WHATSAPP_PHONE_NUMBER_ID",
+            "connected-phone-id",
+            {"phone_number_id": "different-phone-id"},
+        ),
+        (
+            "WHATSAPP_BUSINESS_ACCOUNT_ID",
+            "connected-business-id",
+            {"business_account_id": "different-business-id"},
+        ),
+    ],
+)
+def test_events_for_unconfigured_whatsapp_identity_are_ignored(
+    monkeypatch,
+    configured_name,
+    configured_value,
+    event_kwargs,
+):
+    monkeypatch.setenv(configured_name, configured_value)
+    cursor = FakeCursor()
+    connection = install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(**event_kwargs),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["stored_messages"] == 0
+    assert cursor.records == []
+    assert connection.commits == 0
 
 
 def test_different_country_code_does_not_match(monkeypatch):
@@ -696,7 +913,7 @@ def test_different_country_code_does_not_match(monkeypatch):
     install_connection(monkeypatch, cursor)
     response = signed_webhook_post(
         TestClient(main.app),
-        json_body=payload(phone="+14155552671"),
+        json_body=payload(phone="14155552671"),
     )
     assert response.status_code == 200
     assert [kind for kind, _ in cursor.records if kind in {
@@ -707,15 +924,9 @@ def test_different_country_code_does_not_match(monkeypatch):
 
 @pytest.mark.parametrize(
     "phone",
-    [
-        "9876543210",
-        "014155552671",
-        "not-a-number",
-        "١٤١٥٥٥٥٢٦٧١",
-        "",
-    ],
+    [None, ""],
 )
-def test_invalid_phone_does_not_create_lead_or_message(monkeypatch, phone):
+def test_missing_sender_does_not_create_lead_or_message(monkeypatch, phone):
     cursor = FakeCursor()
     connection = install_connection(monkeypatch, cursor)
     monkeypatch.setattr(
@@ -734,7 +945,9 @@ def test_invalid_phone_does_not_create_lead_or_message(monkeypatch, phone):
     assert connection.commits == 1
 
 
-def test_legacy_phone_match_is_left_unresolved(monkeypatch):
+def test_unique_legacy_phone_match_stores_message_without_creating_lead(
+    monkeypatch,
+):
     cursor = FakeCursor(
         leads={"legacy": (42, "919876543210", None)},
     )
@@ -742,13 +955,85 @@ def test_legacy_phone_match_is_left_unresolved(monkeypatch):
 
     response = signed_webhook_post(
         TestClient(main.app),
-        json_body=payload(phone="+919876543210"),
+        json_body=payload(phone="919876543210"),
     )
 
     assert response.status_code == 200
     assert response.json()["stored_messages"] == 1
-    assert not any(kind in {"lead", "message", "assignment"} for kind, _ in cursor.records)
-    assert any(kind == "followups_cancelled" for kind, _ in cursor.records)
+    assert not any(kind in {"lead", "assignment"}
+                   for kind, _ in cursor.records)
+    assert sum(kind == "message" for kind, _ in cursor.records) == 1
+    assert not any("whatsapp_customer_followup" in str(values)
+                   for _, values in cursor.records)
+
+
+@pytest.mark.parametrize(
+    "raw_phone",
+    ["12345", "971551373275", "919809577803"],
+)
+def test_raw_sender_matches_exact_lead_phone(monkeypatch, raw_phone):
+    cursor = FakeCursor(leads={raw_phone: 42})
+    install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(phone=raw_phone),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["stored_messages"] == 1
+    assert response.json()["messages"][0]["sender"] == raw_phone
+    assert not any(kind in {"lead", "assignment"}
+                   for kind, _ in cursor.records)
+    stored_message = next(
+        params for kind, params in cursor.records if kind == "message"
+    )
+    assert stored_message["message_lead_id"] == 42
+
+
+def test_duplicate_raw_sender_matches_remain_ambiguous(monkeypatch):
+    raw_phone = "12345"
+    cursor = FakeCursor(leads={
+        raw_phone: [
+            (42, raw_phone, None),
+            (43, raw_phone, None),
+        ],
+    })
+    install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(phone=raw_phone),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["stored_messages"] == 0
+    assert not any(
+        kind in {"lead", "assignment", "message"}
+        for kind, _ in cursor.records
+    )
+
+
+def test_raw_sender_stop_is_recorded_without_phone_reformatting(monkeypatch):
+    raw_phone = "12345"
+    cursor = FakeCursor(leads={raw_phone: 42})
+    cursor.assignments[42] = 9
+    configure_auto_reply(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(phone=raw_phone, text="STOP"),
+    )
+
+    assert response.status_code == 200
+    stored = next(
+        values for kind, values in cursor.records
+        if kind == "processed_message"
+    )
+    assert stored["sender_e164"] == raw_phone
+    assert sum(kind == "customer_stop" for kind, _ in cursor.records) == 1
+    assert not any(kind == "auto_reply_send_started" for kind,
+                   _ in cursor.records)
 
 
 def test_non_message_event_does_not_write(monkeypatch):
@@ -756,7 +1041,8 @@ def test_non_message_event_does_not_write(monkeypatch):
     install_connection(monkeypatch, cursor)
     response = signed_webhook_post(
         TestClient(main.app),
-        json_body={"entry": [{"changes": [{"field": "statuses", "value": {}}]}]},
+        json_body={
+            "entry": [{"changes": [{"field": "statuses", "value": {}}]}]},
     )
     assert response.status_code == 200
     assert cursor.records == []
@@ -1119,7 +1405,8 @@ def test_first_assigned_customer_message_gets_one_common_reply(monkeypatch):
     first = signed_webhook_post(client, json_body=payload())
     second = signed_webhook_post(
         client,
-        json_body=payload(message_id="wamid.message-2", text="Another question"),
+        json_body=payload(message_id="wamid.message-2",
+                          text="Another question"),
     )
 
     assert first.status_code == second.status_code == 200
@@ -1152,9 +1439,7 @@ def test_first_assigned_customer_message_gets_one_common_reply(monkeypatch):
     assert accepted_reply["accepted_at"] is not None
 
 
-def test_unassigned_message_is_not_claimed_until_first_eligible_message(
-    monkeypatch,
-):
+def test_existing_lead_never_gets_new_lead_welcome_after_assignment(monkeypatch):
     cursor = FakeCursor(leads={"919876543210": 42})
     configure_auto_reply(monkeypatch, cursor)
     requests_sent = []
@@ -1175,19 +1460,17 @@ def test_unassigned_message_is_not_claimed_until_first_eligible_message(
     )
 
     assert unassigned.status_code == assigned.status_code == 200
-    assert requests_sent == [1]
-    reply_claim = next(
-        values for kind, values in cursor.records
-        if kind == "auto_reply_claim"
-    )
-    assert reply_claim["message_id"] == "wamid.message-2"
+    assert unassigned.json()["stored_messages"] == 1
+    assert assigned.json()["stored_messages"] == 1
+    assert requests_sent == []
+    assert cursor.auto_reply_leads == set()
+    assert not any(kind == "auto_reply_claim" for kind, _ in cursor.records)
 
 
 def test_confirmed_initial_reply_does_not_schedule_customer_followups(
     monkeypatch,
 ):
-    cursor = FakeCursor(leads={"919876543210": 42})
-    cursor.assignments[42] = 9
+    cursor = FakeCursor()
     configure_auto_reply(monkeypatch, cursor)
     monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", "true")
     requests_sent = []
@@ -1344,10 +1627,6 @@ def test_disabled_feature_does_not_schedule_followup_after_initial_reply(
     cursor.assignments[42] = 9
     configure_auto_reply(monkeypatch, cursor)
     monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", "false")
-    monkeypatch.setenv(
-        "WHATSAPP_CUSTOMER_FOLLOWUP_CAMPAIGN_KEY",
-        "approved-campaign",
-    )
     monkeypatch.setattr(
         whatsapp_webhook.requests,
         "post",
@@ -1363,8 +1642,7 @@ def test_disabled_feature_does_not_schedule_followup_after_initial_reply(
 
 
 def test_duplicate_webhook_delivery_is_idempotent(monkeypatch):
-    cursor = FakeCursor(leads={"919876543210": 42})
-    cursor.assignments[42] = 9
+    cursor = FakeCursor()
     configure_auto_reply(monkeypatch, cursor)
     requests_sent = []
     monkeypatch.setattr(
@@ -1383,13 +1661,11 @@ def test_duplicate_webhook_delivery_is_idempotent(monkeypatch):
     assert first.json()["stored_messages"] == 1
     assert duplicate.json()["stored_messages"] == 0
     assert requests_sent == [1]
-    assert sum(
-        1 for kind, _ in cursor.records if kind == "followups_cancelled"
-    ) == 1
+    assert not any(kind == "followups_cancelled" for kind, _ in cursor.records)
     assert len(cursor.auto_reply_leads) == 1
 
 
-def test_customer_reply_cancels_pending_followups(monkeypatch):
+def test_customer_reply_is_captured_without_followup_updates(monkeypatch):
     cursor = FakeCursor(leads={"919876543210": 42})
     cursor.assignments[42] = 9
     install_connection(monkeypatch, cursor)
@@ -1400,15 +1676,8 @@ def test_customer_reply_cancels_pending_followups(monkeypatch):
     )
 
     assert response.status_code == 200
-    cancellations = [
-        params for kind, params in cursor.records
-        if kind == "followups_cancelled"
-    ]
-    assert len(cancellations) == 1
-    assert cancellations[0]["lead_id"] == 42
-    assert cancellations[0]["provider_event_at"].tzinfo is not None
-    assert "COALESCE(trigger_received_at, started_at)" in cancellations[0]["sql"]
-    assert "stage.status IN ('pending', 'processing')" in cancellations[0]["sql"]
+    assert any(kind == "message" for kind, _ in cursor.records)
+    assert not any(kind == "followups_cancelled" for kind, _ in cursor.records)
 
 
 @pytest.mark.parametrize(
@@ -1423,7 +1692,7 @@ def test_customer_reply_cancels_pending_followups(monkeypatch):
         str(int(datetime.now(timezone.utc).timestamp()) + 3600),
     ],
 )
-def test_unknown_provider_timestamp_conservatively_cancels_followups(
+def test_unknown_provider_timestamp_does_not_update_followups(
     monkeypatch, timestamp
 ):
     cursor = FakeCursor(leads={"919876543210": 42})
@@ -1451,25 +1720,15 @@ def test_unknown_provider_timestamp_conservatively_cancels_followups(
         if kind == "processed_message"
     )
     assert stored["provider_event_at"] is None
-    cancellations = [
-        values for kind, values in cursor.records
-        if kind == "followups_cancelled"
-    ]
-    assert len(cancellations) == 1
-    assert cancellations[0]["provider_event_at"] is None
-    assert "unknown_inbound_event_time" in cancellations[0]["sql"]
-    assert "stage.status IN ('pending', 'processing')" in cancellations[0]["sql"]
-    assert cursor.followup_sequences[0]["status"] == "cancelled"
+    assert not any(kind == "followups_cancelled" for kind, _ in cursor.records)
+    assert cursor.followup_sequences[0]["status"] == "active"
     assert [stage["status"] for stage in cursor.followup_stages] == [
-        "cancelled",
-        "cancelled",
+        "pending",
+        "processing",
     ]
-    assert {stage["reason"] for stage in cursor.followup_stages} == {
-        "unknown_inbound_event_time"
-    }
 
 
-def test_out_of_order_provider_events_cancel_only_sequences_they_follow(
+def test_customer_messages_do_not_modify_followup_records(
     monkeypatch,
 ):
     cursor = FakeCursor(leads={"919876543210": 42})
@@ -1488,21 +1747,15 @@ def test_out_of_order_provider_events_cancel_only_sequences_they_follow(
     install_connection(monkeypatch, cursor)
     client = TestClient(main.app)
 
-    old_event_at = sequence_started - timedelta(minutes=1)
     old_event = signed_webhook_post(
         client,
         json_body=payload(
-            timestamp=str(int(old_event_at.timestamp())),
+            timestamp=str(
+                int((sequence_started - timedelta(minutes=1)).timestamp())),
             message_id="wamid.old-event",
         ),
     )
     assert old_event.status_code == 200
-    assert cursor.followup_sequences[0]["status"] == "active"
-    assert [stage["status"] for stage in cursor.followup_stages] == [
-        "pending",
-        "pending",
-    ]
-
     new_event = signed_webhook_post(
         client,
         json_body=payload(
@@ -1511,11 +1764,12 @@ def test_out_of_order_provider_events_cancel_only_sequences_they_follow(
         ),
     )
     assert new_event.status_code == 200
-    assert cursor.followup_sequences[0]["status"] == "cancelled"
+    assert cursor.followup_sequences[0]["status"] == "active"
     assert [stage["status"] for stage in cursor.followup_stages] == [
-        "cancelled",
-        "cancelled",
+        "pending",
+        "pending",
     ]
+    assert not any(kind == "followups_cancelled" for kind, _ in cursor.records)
 
 
 def test_duplicate_delivery_preserves_first_event_timestamp(
@@ -1555,14 +1809,12 @@ def test_duplicate_delivery_preserves_first_event_timestamp(
     assert sum(
         kind == "processed_message" for kind, _ in cursor.records
     ) == 1
-    assert sum(
-        kind == "followups_cancelled" for kind, _ in cursor.records
-    ) == 1
+    assert not any(kind == "followups_cancelled" for kind, _ in cursor.records)
     assert "Conflicting duplicate verified WhatsApp event ignored" in caplog.text
     assert "Changed duplicate content" not in caplog.text
 
 
-def test_whatsapp_opt_out_is_stored_as_inbound_message_and_cancels(
+def test_whatsapp_opt_out_is_stored_and_still_blocks_immediate_reply(
     monkeypatch,
 ):
     cursor = FakeCursor(leads={"919876543210": 42})
@@ -1593,7 +1845,7 @@ def test_whatsapp_opt_out_is_stored_as_inbound_message_and_cancels(
     ]
     assert len(inbound) == 1
     assert inbound[0]["message_lead_id"] == 42
-    assert any(kind == "followups_cancelled" for kind, _ in cursor.records)
+    assert sum(kind == "customer_stop" for kind, _ in cursor.records) == 1
     assert requests_sent == [1]
 
 
@@ -1631,7 +1883,7 @@ def test_own_account_message_is_ignored(monkeypatch):
     response = signed_webhook_post(
         TestClient(main.app),
         json_body=payload(
-            phone="+15550000000",
+            phone="15550000000",
             business_phone="15550000000",
         ),
     )
@@ -1717,6 +1969,16 @@ class SharedWhatsAppCursor:
             if "pg_advisory_xact_lock" in query:
                 self.result = None
             elif (
+                "WHERE phone = %(phone)s" in query
+                and "FROM public.leads" in query
+            ):
+                self.rows = [
+                    (lead_id,)
+                    for stored_phone, lead_id in self.store.leads.items()
+                    if stored_phone == values["phone"]
+                    or f"+{stored_phone}" == f"+{values['phone']}"
+                ]
+            elif (
                 "SELECT lead_id, phone, canonical_phone" in query
                 and "FROM public.leads" in query
             ):
@@ -1757,7 +2019,7 @@ class SharedWhatsAppCursor:
                                     _fake_opt_out_classification(
                                         values["message_type"],
                                         message_text,
-                                    )
+                                )
                             },
                         )
                     )
@@ -1861,6 +2123,8 @@ class SharedWhatsAppCursor:
                 )
             elif "SELECT campaign_id" in query:
                 self.result = (77,)
+            elif "FROM public.market_sources" in query:
+                self.result = (4,)
             elif (
                 "INSERT INTO public.whatsapp_customer_followup_sequences"
                 in query
@@ -1872,6 +2136,8 @@ class SharedWhatsAppCursor:
                 in query
             ):
                 self.store.records.append(("followup_stage", values))
+            elif "UPDATE public.leads" in query:
+                self.store.records.append(("lead_update", values))
             elif "SELECT la.user_id" in query:
                 user_id = self.store.assignments.get(values["lead_id"])
                 self.result = (user_id,) if user_id is not None else None
@@ -1879,6 +2145,7 @@ class SharedWhatsAppCursor:
                 self.result = (values["lead_id"],)
             elif "INSERT INTO public.lead_messages" in query:
                 self.store.records.append(("message", values))
+                self.result = (1,)
             else:
                 raise AssertionError(f"Unexpected SQL: {query}")
 
@@ -1942,16 +2209,16 @@ def test_concurrent_messages_for_one_lead_send_at_most_one_reply(monkeypatch):
         responses = list(executor.map(deliver, range(8)))
 
     assert all(response.status_code == 200 for response in responses)
-    assert requests_sent == [1]
-    assert store.auto_reply_leads == {42}
-    assert store.statuses[42] == "replied"
+    assert requests_sent == []
+    assert store.auto_reply_leads == set()
+    assert store.statuses == {}
     assert sum(
         1 for kind, values in store.records
         if kind == "message"
         and values["messages"].startswith(
             whatsapp_webhook.OUTGOING_MESSAGE_MARKER
         )
-    ) == 1
+    ) == 0
 
 
 def test_concurrent_duplicate_opt_out_deliveries_are_idempotent(monkeypatch):
@@ -1983,7 +2250,8 @@ def test_concurrent_duplicate_opt_out_deliveries_are_idempotent(monkeypatch):
         responses = list(executor.map(deliver, range(8)))
 
     assert all(response.status_code == 200 for response in responses)
-    assert sum(response.json()["stored_messages"] for response in responses) == 1
+    assert sum(response.json()["stored_messages"]
+               for response in responses) == 1
     assert sum(
         kind == "customer_stop" for kind, _ in store.records
     ) == 1
@@ -2002,8 +2270,7 @@ def test_api_failure_status_is_safe_and_not_retried(
     api_response,
     expected_status,
 ):
-    cursor = FakeCursor(leads={"919876543210": 42})
-    cursor.assignments[42] = 9
+    cursor = FakeCursor()
     configure_auto_reply(monkeypatch, cursor)
     requests_sent = []
     monkeypatch.setattr(
@@ -2032,8 +2299,7 @@ def test_api_failure_status_is_safe_and_not_retried(
 
 
 def test_timeout_is_unknown_and_does_not_retry(monkeypatch):
-    cursor = FakeCursor(leads={"919876543210": 42})
-    cursor.assignments[42] = 9
+    cursor = FakeCursor()
     configure_auto_reply(monkeypatch, cursor)
     requests_sent = []
 
@@ -2118,6 +2384,60 @@ def test_whatsapp_reply_reconciliation_migration_tracks_attempt_evidence(
     assert "sales_person_id INTEGER" in script
     assert "send_tracking_enabled BOOLEAN NOT NULL DEFAULT false" in script
     assert "send_started_at TIMESTAMPTZ" in script
+
+
+def test_raw_whatsapp_sender_migration_is_forward_only_and_non_destructive(
+    monkeypatch,
+):
+    from importlib import import_module
+
+    migration = import_module(
+        "backend.alembic.versions."
+        "20261111_32_raw_whatsapp_sender_support"
+    )
+    statements = []
+
+    class Operations:
+        def execute(self, statement):
+            statements.append(str(statement))
+
+    monkeypatch.setattr(migration, "op", Operations())
+    migration.upgrade()
+
+    script = "\n".join(statements)
+    assert migration.revision == "20261111_32"
+    assert migration.down_revision == "20261107_31"
+    assert "NEW.canonical_phone IS NULL" in script
+    assert "NEW.source = 'WhatsApp'" in script
+    assert "OLD.canonical_phone IS NULL" in script
+    assert "ALTER COLUMN sender_e164 TYPE TEXT" in script
+    assert "ADD COLUMN recipient_phone TEXT" in script
+    assert "ALTER COLUMN phone_e164 DROP NOT NULL" in script
+    assert "public.is_whatsapp_opt_out_message(" in script
+    assert "trg_whatsapp_consent_event_validate()" in script
+    assert "lead_phone <> NEW.phone_e164" in script
+    assert (
+        "CREATE OR REPLACE FUNCTION public.link_verified_whatsapp_message"
+        in script
+    )
+    assert "lead_phone IS DISTINCT FROM message_row.sender_e164" in script
+    assert "UPDATE public.leads" not in script
+    assert "UPDATE public.whatsapp_consent_events" not in script
+    assert "DELETE FROM public." not in script
+    with pytest.raises(RuntimeError, match="forward-only"):
+        migration.downgrade()
+
+
+def test_raw_phone_identity_lock_also_serializes_canonical_imports():
+    locked_values = []
+
+    class LockCursor:
+        def execute(self, _query, params):
+            locked_values.append(params["canonical_phone"])
+
+    whatsapp_webhook._lock_phone_identity(LockCursor(), "971551373275")
+
+    assert locked_values == ["971551373275", "+971551373275"]
 
 
 def test_whatsapp_event_timestamp_migration_is_forward_only(monkeypatch):

@@ -1,9 +1,21 @@
+import hashlib
+import hmac
+import json
 from datetime import datetime, timezone
 from importlib import import_module
 from fastapi.testclient import TestClient
+import pytest
 
 import backend.instagram_webhook as webhook
 import backend.main as main
+
+
+TEST_META_APP_SECRET = "instagram-webhook-test-secret"
+
+
+@pytest.fixture(autouse=True)
+def configure_meta_app_secret(monkeypatch):
+    monkeypatch.setenv("META_APP_SECRET", TEST_META_APP_SECRET)
 
 
 class Result:
@@ -141,6 +153,23 @@ def _mock_response(payload, ok=True, status_code=200):
     return MockResponse()
 
 
+def _signed_post(client, payload):
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    digest = hmac.new(
+        TEST_META_APP_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return client.post(
+        "/instagram/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": f"sha256={digest}",
+        },
+    )
+
+
 def setup_function():
     main.app.dependency_overrides.clear()
 
@@ -176,14 +205,14 @@ def test_customer_comment_generates_and_sends_single_reply(monkeypatch):
         from_username="prospective_buyer",
     )
 
-    result = client.post("/instagram/webhook", json=payload)
+    result = _signed_post(client, payload)
 
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
     assert len(requests_sent) == 1
     assert "comm-1/replies" in requests_sent[0]["url"]
     assert requests_sent[0]["data"]["message"] == "The price of Toyota Fortuner is 45000"
-    assert engine.connection.processed["comm-1"] == "sent"
+    assert engine.connection.processed["comm-1"] == "replied"
     assert engine.connection.processed["rep-101"] == "self"
 
 
@@ -214,8 +243,8 @@ def test_duplicate_customer_comment_is_skipped(monkeypatch):
         from_username="prospective_buyer",
     )
 
-    first_result = client.post("/instagram/webhook", json=payload)
-    second_result = client.post("/instagram/webhook", json=payload)
+    first_result = _signed_post(client, payload)
+    second_result = _signed_post(client, payload)
 
     assert first_result.status_code == 200
     assert second_result.status_code == 200
@@ -247,7 +276,7 @@ def test_self_authored_comment_by_id_is_skipped(monkeypatch):
         from_username="official_dealer",
     )
 
-    result = client.post("/instagram/webhook", json=payload)
+    result = _signed_post(client, payload)
 
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
@@ -281,12 +310,12 @@ def test_self_authored_comment_by_username_is_skipped(monkeypatch):
         from_username="official_dealer",
     )
 
-    result = client.post("/instagram/webhook", json=payload)
+    result = _signed_post(client, payload)
 
     assert result.status_code == 200
     assert len(requests_sent) == 0
     assert len(ai_calls) == 0
-    assert engine.connection.processed["self-comm-2"] == "self"
+    assert engine.connection.processed["self-comm-2"] == "skipped"
 
 
 def test_webhook_verification(monkeypatch):
@@ -342,7 +371,7 @@ def test_ai_failure_records_failed_status(monkeypatch):
         from_username="buyer_one",
     )
 
-    result = client.post("/instagram/webhook", json=payload)
+    result = _signed_post(client, payload)
 
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
@@ -375,11 +404,11 @@ def test_meta_reply_failure_records_failed_status(monkeypatch):
         from_username="buyer_two",
     )
 
-    result = client.post("/instagram/webhook", json=payload)
+    result = _signed_post(client, payload)
 
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
-    assert engine.connection.processed["fail-comm-2"] == "failed"
+    assert engine.connection.processed["fail-comm-2"] == "unknown"
 
 
 def test_migration_create_instagram_processed_comments(monkeypatch):
@@ -397,15 +426,18 @@ def test_migration_create_instagram_processed_comments(monkeypatch):
     monkeypatch.setattr(migration, "op", Operations())
 
     migration.upgrade()
-    create_table = next(call for call in calls if call[0] == "create_table")
-    assert create_table[1][0] == "instagram_processed_comments"
-    assert create_table[2]["schema"] == "public"
-
-    columns = {col.name: col for col in create_table[1][1:]}
-    assert "comment_id" in columns
-    assert columns["comment_id"].primary_key is True
-    assert "status" in columns
-    assert columns["status"].nullable is False
+    execute_call = next(call for call in calls if call[0] == "execute")
+    sql = " ".join(str(execute_call[1][0]).lower().split())
+    assert "create table if not exists public.instagram_processed_comments" in sql
+    assert "comment_id varchar(255) primary key" in sql
+    assert "status varchar(50) not null default 'processing'" in sql
+    assert "created_at timestamptz not null default current_timestamp" in sql
+    assert "updated_at timestamptz not null default current_timestamp" in sql
+    assert "constraint ck_instagram_processed_comments_status" in sql
+    assert "check (status in (" in sql
+    assert (
+        "'processing', 'replied', 'failed', 'skipped', 'unknown'"
+    ) in sql
 
     migration.downgrade()
     drop_table = next(call for call in calls if call[0] == "drop_table")

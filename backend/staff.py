@@ -14,11 +14,6 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.auth import admin_user, business_manager_user, sales_person_user
-from backend.config import (
-    whatsapp_customer_followup_campaign_key,
-    whatsapp_customer_followup_enabled,
-    whatsapp_customer_followup_settings,
-)
 from backend.database import (
     business_manager_assignments_table,
     engine,
@@ -28,9 +23,8 @@ from backend.database import (
     priority_table,
     users_table,
 )
-from backend.whatsapp_consent import check_customer_followup_permission
-from backend.whatsapp_customer_followups import _customer_has_opted_out
 from backend.whatsapp_provider import (
+    PROVIDER_MESSAGE_ID_PATTERN,
     confirmed_provider_message_id,
     definite_provider_rejection,
 )
@@ -66,7 +60,7 @@ class ManualSendAttemptReconciliation(BaseModel):
         default=None,
         min_length=1,
         max_length=512,
-        pattern=r"^[A-Za-z0-9._:-]+$",
+        pattern=PROVIDER_MESSAGE_ID_PATTERN,
     )
     accepted_at: datetime | None = None
 
@@ -95,7 +89,8 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
     return connection.execute(
         text(
             """
-            SELECT lead.canonical_phone,
+                        SELECT lead.phone,
+                                     lead.canonical_phone,
                    latest.provider_event_at AS latest_inbound_at,
                    COALESCE(
                        latest.provider_event_at >
@@ -112,9 +107,11 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
                 WHERE message.lead_id = lead.lead_id
                   AND message.direction = 'inbound'
                   AND message.signature_verified IS TRUE
-                  AND message.sender_e164 = regexp_replace(
-                      lead.canonical_phone, '^\\+', ''
-                  )
+                  AND message.sender_e164 = CASE
+                      WHEN lead.canonical_phone IS NOT NULL
+                          THEN regexp_replace(lead.canonical_phone, '^\\+', '')
+                      ELSE lead.phone
+                  END
                 ORDER BY message.ingested_at DESC, message.message_id DESC
                 LIMIT 1
             ) AS latest ON TRUE
@@ -201,14 +198,43 @@ def _begin_manual_send_attempt(
         if lead is None:
             raise HTTPException(status_code=404, detail="Lead not assigned")
 
+        unresolved_attempt = connection.execute(
+            text(
+                """
+                SELECT attempt_id, status
+                FROM public.whatsapp_manual_send_attempts
+                WHERE lead_id = :lead_id
+                  AND status IN ('processing', 'unknown')
+                ORDER BY started_at, attempt_id
+                LIMIT 1
+                """
+            ),
+            {"lead_id": lead_id},
+        ).mappings().first()
+        if unresolved_attempt is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "An earlier WhatsApp send attempt has an unresolved "
+                    "outcome; reconcile attempt "
+                    f"{unresolved_attempt['attempt_id']} before sending"
+                ),
+            )
+
+        phone = lead["phone"]
         canonical_phone = lead["canonical_phone"]
-        if (
-            canonical_phone is None
-            or canonicalize_phone(canonical_phone) != canonical_phone
-        ):
+        if not isinstance(phone, str) or not phone:
             raise HTTPException(
                 status_code=422,
                 detail="Lead does not have a valid WhatsApp phone number",
+            )
+        if (
+            canonical_phone is not None
+            and canonicalize_phone(canonical_phone) != canonical_phone
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Lead canonical phone identity is invalid",
             )
         if lead["latest_inbound_at"] is None:
             raise HTTPException(
@@ -228,10 +254,10 @@ def _begin_manual_send_attempt(
                 """
                 INSERT INTO public.whatsapp_manual_send_attempts
                     (attempt_id, lead_id, sales_person_id, phone_e164,
-                     message_text, status)
+                     recipient_phone, message_text, status)
                 VALUES
                     (:attempt_id, :lead_id, :sales_person_id, :phone_e164,
-                     :message_text, 'processing')
+                     :recipient_phone, :message_text, 'processing')
                 """
             ),
             {
@@ -239,30 +265,18 @@ def _begin_manual_send_attempt(
                 "lead_id": lead_id,
                 "sales_person_id": sales_person_id,
                 "phone_e164": canonical_phone,
+                "recipient_phone": (
+                    canonical_phone[1:]
+                    if canonical_phone is not None
+                    else phone
+                ),
                 "message_text": stored_message,
             },
         )
-    return attempt_id, canonical_phone[1:]
-
-
-def _manual_followup_config() -> tuple[str, int, int] | None:
-    if not whatsapp_customer_followup_enabled():
-        return None
-    campaign_key = whatsapp_customer_followup_campaign_key()
-    if not campaign_key:
-        return None
-    try:
-        first_delay, second_delay, _poll, _first, _second = (
-            whatsapp_customer_followup_settings()
-        )
-    except RuntimeError as error:
-        logger.error(
-            "WhatsApp customer follow-up configuration is invalid "
-            "(error=%s)",
-            error,
-        )
-        return None
-    return campaign_key, first_delay, second_delay
+    recipient_phone = (
+        canonical_phone[1:] if canonical_phone is not None else phone
+    )
+    return attempt_id, recipient_phone
 
 
 def _record_manual_send_outcome(
@@ -275,7 +289,6 @@ def _record_manual_send_outcome(
     reason: str | None = None,
     reconciliation_reference: str | None = None,
     reconciled_by: int | None = None,
-    allow_followup_scheduling: bool = True,
 ) -> tuple[bool, bool]:
     if outcome not in {"accepted", "failed", "unknown"}:
         raise ValueError(f"Unsupported manual WhatsApp outcome: {outcome}")
@@ -303,8 +316,7 @@ def _record_manual_send_outcome(
             text(
                 """
                 SELECT lead_id, sales_person_id, phone_e164, message_text,
-                       status, provider_message_id, history_recorded_at,
-                       started_at
+                      status, provider_message_id, history_recorded_at
                 FROM public.whatsapp_manual_send_attempts
                 WHERE attempt_id = :attempt_id
                 FOR UPDATE
@@ -315,10 +327,6 @@ def _record_manual_send_outcome(
         if attempt is None:
             raise RuntimeError("Manual WhatsApp send attempt disappeared")
 
-        allow_followup_scheduling = (
-            allow_followup_scheduling
-            and attempt["status"] == "processing"
-        )
         if outcome != "accepted":
             if attempt["status"] == "accepted":
                 return True, False
@@ -439,262 +447,7 @@ def _record_manual_send_outcome(
                 {"attempt_id": attempt_id},
             )
 
-        can_replace_sequence = _cancel_active_manual_followups(
-            connection,
-            lead_id=int(attempt["lead_id"]),
-            accepted_at=accepted_at,
-        )
-        followup_config = _manual_followup_config()
-        if (
-            allow_followup_scheduling
-            and can_replace_sequence
-            and followup_config is not None
-        ):
-            campaign_key, first_delay, second_delay = followup_config
-            follow_up_scheduled = _schedule_manual_followups(
-                connection,
-                lead_id=int(attempt["lead_id"]),
-                sales_person_id=int(attempt["sales_person_id"]),
-                provider_message_id=provider_message_id,
-                accepted_at=accepted_at,
-                attempt_started_at=attempt["started_at"],
-                campaign_key=campaign_key,
-                first_delay=first_delay,
-                second_delay=second_delay,
-            )
     return True, follow_up_scheduled
-
-
-def _cancel_active_manual_followups(
-    connection: Any,
-    *,
-    lead_id: int,
-    accepted_at: datetime,
-) -> bool:
-    active_sequence = connection.execute(
-        text(
-            """
-            SELECT sequence_id, started_at
-            FROM public.whatsapp_customer_followup_sequences
-            WHERE lead_id = :lead_id AND status = 'active'
-            FOR UPDATE
-            """
-        ),
-        {"lead_id": lead_id},
-    ).mappings().first()
-    if (
-        active_sequence is not None
-        and active_sequence["started_at"] >= accepted_at
-    ):
-        return False
-
-    connection.execute(
-        text(
-            """
-            WITH cancelled_sequences AS (
-                UPDATE public.whatsapp_customer_followup_sequences
-                SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
-                WHERE lead_id = :lead_id
-                  AND status = 'active'
-                RETURNING sequence_id
-            )
-            UPDATE public.whatsapp_customer_followup_stages AS stage
-            SET status = 'cancelled',
-                reason = 'replaced_by_manual_message',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE stage.sequence_id IN (
-                SELECT sequence_id FROM cancelled_sequences
-            )
-              AND stage.status IN ('pending', 'processing')
-            """
-        ),
-        {"lead_id": lead_id},
-    )
-    return True
-
-
-def _schedule_manual_followups(
-    connection: Any,
-    *,
-    lead_id: int,
-    sales_person_id: int,
-    provider_message_id: str,
-    accepted_at: datetime,
-    attempt_started_at: datetime,
-    campaign_key: str,
-    first_delay: int,
-    second_delay: int,
-) -> bool:
-    campaign = connection.execute(
-        text(
-            """
-            SELECT campaign_id
-            FROM public.whatsapp_consent_campaigns
-            WHERE campaign_key = :campaign_key
-              AND status = 'active'
-              AND (starts_at IS NULL OR starts_at <= :accepted_at)
-              AND (ends_at IS NULL OR ends_at > :accepted_at)
-            """
-        ),
-        {"campaign_key": campaign_key, "accepted_at": accepted_at},
-    ).mappings().first()
-    if campaign is None:
-        return False
-    campaign_id = int(campaign["campaign_id"])
-
-    assignment = connection.execute(
-        text(
-            """
-            SELECT assignment.user_id, user_row.status AS user_status,
-                   user_row.user_type_id
-            FROM public.lead_assignments AS assignment
-            JOIN public.users AS user_row
-                ON user_row.user_id = assignment.user_id
-            WHERE assignment.lead_id = :lead_id
-              AND assignment.user_id = :sales_person_id
-              AND assignment.unassigned_at IS NULL
-            ORDER BY assignment.assigned_at DESC, assignment.id DESC
-            LIMIT 1
-            FOR UPDATE OF assignment, user_row
-            """
-        ),
-        {"lead_id": lead_id, "sales_person_id": sales_person_id},
-    ).mappings().first()
-    if (
-        assignment is None
-        or assignment["user_status"] != 1
-        or assignment["user_type_id"] != 3
-    ):
-        return False
-
-    if not check_customer_followup_permission(
-        connection, lead_id, campaign_id
-    ).allowed:
-        return False
-    if _customer_has_opted_out(connection, lead_id, campaign_id):
-        return False
-
-    inbound_times = connection.execute(
-        text(
-            """
-            SELECT
-                MAX(message.provider_event_at) AS latest_event_at,
-                (
-                    SELECT message.provider_event_at
-                    FROM public.whatsapp_processed_messages AS message
-                    WHERE message.lead_id = :lead_id
-                      AND message.direction = 'inbound'
-                      AND message.signature_verified IS TRUE
-                    ORDER BY message.ingested_at DESC, message.message_id
-                    LIMIT 1
-                ) AS latest_ingested_event_at,
-                EXISTS (
-                    SELECT 1
-                    FROM public.whatsapp_processed_messages AS message
-                    WHERE message.lead_id = :lead_id
-                      AND message.direction = 'inbound'
-                      AND message.signature_verified IS TRUE
-                      AND message.ingested_at >= :attempt_started_at
-                ) AS inbound_arrived_during_attempt
-            FROM public.whatsapp_processed_messages AS message
-            WHERE message.lead_id = :lead_id
-              AND message.direction = 'inbound'
-              AND message.signature_verified IS TRUE
-            """
-        ),
-        {
-            "lead_id": lead_id,
-            "accepted_at": accepted_at,
-            "attempt_started_at": attempt_started_at,
-        },
-    ).mappings().first()
-    latest_inbound = inbound_times["latest_event_at"]
-    if (
-        latest_inbound is None
-        or inbound_times["latest_ingested_event_at"] is None
-        or inbound_times["inbound_arrived_during_attempt"]
-        or latest_inbound >= accepted_at
-    ):
-        return False
-    service_window_open = connection.execute(
-        text(
-            """
-            SELECT :latest_inbound >
-                :accepted_at - INTERVAL '24 hours'
-            """
-        ),
-        {
-            "latest_inbound": latest_inbound,
-            "accepted_at": accepted_at,
-        },
-    ).scalar_one()
-    if not service_window_open:
-        return False
-
-    sequence = connection.execute(
-        text(
-            """
-            INSERT INTO public.whatsapp_customer_followup_sequences
-                (lead_id, sales_person_id, campaign_id, trigger_message_id,
-                 started_at, trigger_received_at, status)
-            VALUES
-                (:lead_id, :sales_person_id, :campaign_id,
-                 :trigger_message_id, :accepted_at, NULL, 'cancelled')
-            ON CONFLICT (trigger_message_id) DO NOTHING
-            RETURNING sequence_id
-            """
-        ),
-        {
-            "lead_id": lead_id,
-            "sales_person_id": sales_person_id,
-            "campaign_id": campaign_id,
-            "trigger_message_id": provider_message_id,
-            "accepted_at": accepted_at,
-        },
-    ).mappings().first()
-    if sequence is None:
-        return False
-    sequence_id = sequence["sequence_id"]
-
-    activated = connection.execute(
-        text(
-            """
-            UPDATE public.whatsapp_customer_followup_sequences
-            SET status = 'active', updated_at = CURRENT_TIMESTAMP
-            WHERE sequence_id = :sequence_id AND status = 'cancelled'
-            RETURNING sequence_id
-            """
-        ),
-        {"sequence_id": sequence_id},
-    ).mappings().first()
-    if activated is None:
-        raise RuntimeError("New manual WhatsApp follow-up sequence was not activated")
-
-    stage_statement = text(
-        """
-        INSERT INTO public.whatsapp_customer_followup_stages
-            (sequence_id, stage, due_at, status)
-        VALUES (
-            :sequence_id, :stage,
-            :accepted_at + make_interval(mins => :delay_minutes),
-            'pending'
-        )
-        """
-    )
-    for stage_number, delay_minutes in (
-        (1, first_delay),
-        (2, second_delay),
-    ):
-        connection.execute(
-            stage_statement,
-            {
-                "sequence_id": sequence_id,
-                "stage": stage_number,
-                "accepted_at": accepted_at,
-                "delay_minutes": delay_minutes,
-            },
-        )
-    return True
 
 
 @router.get("/business-manager/me")
@@ -1169,7 +922,6 @@ def reconcile_manual_whatsapp_send_attempt(
         accepted_at=accepted_at,
         reconciliation_reference=reconciliation.evidence_reference,
         reconciled_by=int(user["user_id"]),
-        allow_followup_scheduling=False,
     )
     return {
         "attempt_id": str(attempt_id),

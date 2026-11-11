@@ -672,6 +672,7 @@ def test_facebook_webhook_endpoint_hmac_sha256_authentication(monkeypatch):
 
     secret = "meta-test-secret-4321"
     monkeypatch.setenv("FACEBOOK_APP_SECRET", secret)
+    monkeypatch.setattr(fb_webhook, "engine", FacebookWebhookEngine())
     client = TestClient(main.app)
 
     payload = _facebook_payload(
@@ -819,4 +820,3 @@ def test_facebook_webhook_restricts_automated_replies_strictly_to_auto_demo_lab(
     assert engine.connection.processed["comm-auto-demo-111"] == "sent"
     assert len(captured_replies) == 1
     assert captured_replies[0]["data"]["access_token"] == "token-auto-demo-lab"
-

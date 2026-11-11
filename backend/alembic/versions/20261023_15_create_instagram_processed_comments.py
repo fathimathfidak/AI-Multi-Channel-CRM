@@ -1,5 +1,4 @@
 from alembic import op
-import sqlalchemy as sa
 
 
 revision = "20261023_15"
@@ -9,23 +8,19 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "instagram_processed_comments",
-        sa.Column("comment_id", sa.String(length=255), primary_key=True),
-        sa.Column("status", sa.String(length=50), nullable=False),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text("CURRENT_TIMESTAMP"),
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text("CURRENT_TIMESTAMP"),
-        ),
-        schema="public",
+    op.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.instagram_processed_comments (
+            comment_id VARCHAR(255) PRIMARY KEY,
+            status VARCHAR(50) NOT NULL DEFAULT 'processing',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT ck_instagram_processed_comments_status
+                CHECK (status IN (
+                    'processing', 'replied', 'failed', 'skipped', 'unknown'
+                ))
+        )
+        """
     )
 
 

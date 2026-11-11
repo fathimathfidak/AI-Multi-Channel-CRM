@@ -22,12 +22,10 @@ from backend.config import (
 )
 from backend.lead_assignment import assign_lead_and_notify
 from backend.lead_phone_identity import (
-    find_lead_by_canonical_phone,
     lock_canonical_phone,
 )
 from backend.whatsapp_provider import confirmed_provider_message_id
 from backend.whatsapp_phone import (
-    canonicalize_webhook_sender,
     mask_phone,
 )
 
@@ -49,26 +47,50 @@ def _is_valid_meta_signature(
     signature: str | None,
     app_secret: str,
 ) -> bool:
-    if signature is None or META_SIGNATURE_PATTERN.fullmatch(signature) is None:
-        return False
+    return _meta_signature_failure_reason(body, signature, app_secret) is None
 
+
+def _meta_signature_failure_reason(
+    body: bytes,
+    signature: str | None,
+    app_secret: str,
+) -> str | None:
+    if signature is None:
+        return "missing"
+    if META_SIGNATURE_PATTERN.fullmatch(signature) is None:
+        return "malformed"
     expected_signature = "sha256=" + hmac.new(
         app_secret.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected_signature, signature)
+    if not hmac.compare_digest(expected_signature, signature):
+        return "mismatch"
+    return None
 
 
 def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract message metadata from WhatsApp webhook payloads."""
     events: list[dict[str, Any]] = []
+    configured_phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    configured_business_account_id = os.getenv(
+        "WHATSAPP_BUSINESS_ACCOUNT_ID"
+    )
     entries = payload.get("entry", [])
     if not isinstance(entries, list):
         return events
 
     for entry in entries:
         if not isinstance(entry, dict):
+            continue
+        if (
+            configured_business_account_id
+            and entry.get("id") != configured_business_account_id
+        ):
+            logger.warning(
+                "Ignoring WhatsApp webhook event for an unconfigured "
+                "business account"
+            )
             continue
         changes = entry.get("changes", [])
         if not isinstance(changes, list):
@@ -85,6 +107,20 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
             contacts = value.get("contacts", [])
             metadata = value.get("metadata", {})
+            phone_number_id = (
+                metadata.get("phone_number_id")
+                if isinstance(metadata, dict)
+                else None
+            )
+            if (
+                configured_phone_number_id
+                and phone_number_id != configured_phone_number_id
+            ):
+                logger.warning(
+                    "Ignoring WhatsApp webhook event for an unconfigured "
+                    "phone number"
+                )
+                continue
             business_phone = (
                 metadata.get("display_phone_number")
                 if isinstance(metadata, dict)
@@ -100,7 +136,14 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 if not isinstance(message, dict):
                     continue
                 sender = message.get("from")
-                contact = contacts_by_wa_id.get(sender, {})
+                contact_id = (
+                    sender[1:]
+                    if isinstance(sender, str) and sender.startswith("+")
+                    else sender
+                )
+                contact = contacts_by_wa_id.get(
+                    sender, contacts_by_wa_id.get(contact_id, {})
+                )
                 profile = contact.get("profile", {})
                 text = message.get("text")
                 events.append({
@@ -117,12 +160,6 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     ),
                 })
     return events
-
-
-def _canonical_sender(value: Any) -> str | None:
-    """Return E.164 digits for existing WhatsApp evidence columns."""
-    canonical_phone = canonicalize_webhook_sender(value)
-    return canonical_phone[1:] if canonical_phone is not None else None
 
 
 def _message_datetime(timestamp: Any) -> datetime | None:
@@ -190,13 +227,32 @@ def _database_connection() -> psycopg.Connection:
     )
 
 
-def _find_lead(cursor: Any, canonical_phone: str) -> tuple[str, int | None, tuple[int, ...]]:
-    match = find_lead_by_canonical_phone(cursor, canonical_phone)
-    return match.status, match.lead_id, match.candidate_ids
+def _find_lead(
+    cursor: Any,
+    phone: str,
+) -> tuple[str, int | None, tuple[int, ...]]:
+    cursor.execute(
+        """
+        SELECT lead_id
+        FROM public.leads
+        WHERE phone = %(phone)s
+           OR regexp_replace(canonical_phone, '^\\+', '') = %(phone)s
+        ORDER BY lead_id
+        """,
+        {"phone": phone},
+    )
+    candidate_ids = tuple(sorted({int(row[0]) for row in cursor.fetchall()}))
+    if len(candidate_ids) > 1:
+        return "ambiguous", None, candidate_ids
+    if candidate_ids:
+        return "matched", candidate_ids[0], candidate_ids
+    return "not_found", None, ()
 
 
-def _lock_phone_identity(cursor: Any, canonical_phone: str) -> None:
-    lock_canonical_phone(cursor, canonical_phone)
+def _lock_phone_identity(cursor: Any, phone: str) -> None:
+    lock_canonical_phone(cursor, phone)
+    if phone.isascii() and phone.isdecimal():
+        lock_canonical_phone(cursor, f"+{phone}")
 
 
 def _active_sales_person(cursor: Any, lead_id: int) -> int | None:
@@ -218,11 +274,7 @@ def _active_sales_person(cursor: Any, lead_id: int) -> int | None:
     return int(row[0]) if row is not None else None
 
 
-def _create_lead(
-    cursor: Any,
-    event: dict[str, Any],
-    canonical_phone: str,
-) -> int | None:
+def _whatsapp_market_source_id(cursor: Any) -> int:
     cursor.execute(
         """
         SELECT market_source_id
@@ -235,24 +287,35 @@ def _create_lead(
     source = cursor.fetchone()
     if source is None:
         raise RuntimeError("WhatsApp market source is not configured")
+    return int(source[0])
+
+
+def _create_lead(
+    cursor: Any,
+    event: dict[str, Any],
+    phone: str,
+) -> int | None:
+    market_source_id = _whatsapp_market_source_id(cursor)
 
     cursor.execute(
         """
         INSERT INTO public.leads
             (name, phone, canonical_phone, source, message, market_source_id,
              created_at, updated_at)
-        VALUES (%(name)s, %(phone)s, %(canonical_phone)s, 'WhatsApp', %(message)s,
-                %(market_source_id)s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        VALUES (%(name)s, %(phone)s, %(canonical_phone)s, %(source)s,
+                %(message)s, %(market_source_id)s, CURRENT_TIMESTAMP,
+                CURRENT_TIMESTAMP)
         ON CONFLICT (canonical_phone)
             WHERE canonical_phone IS NOT NULL DO NOTHING
         RETURNING lead_id
         """,
         {
             "name": event.get("profile_name"),
-            "phone": canonical_phone,
-            "canonical_phone": canonical_phone,
+            "phone": phone,
+            "canonical_phone": None,
+            "source": "WhatsApp",
             "message": event.get("text"),
-            "market_source_id": source[0],
+            "market_source_id": market_source_id,
         },
     )
     row = cursor.fetchone()
@@ -264,18 +327,18 @@ def _create_lead(
 def _resolve_or_create_lead(
     cursor: Any,
     event: dict[str, Any],
-    canonical_phone: str,
+    phone: str,
 ) -> tuple[str, int | None, bool, tuple[int, ...]]:
-    _lock_phone_identity(cursor, canonical_phone)
-    outcome, lead_id, candidate_ids = _find_lead(cursor, canonical_phone)
+    _lock_phone_identity(cursor, phone)
+    outcome, lead_id, candidate_ids = _find_lead(cursor, phone)
     if outcome != "not_found":
         return outcome, lead_id, False, candidate_ids
 
-    lead_id = _create_lead(cursor, event, canonical_phone)
+    lead_id = _create_lead(cursor, event, phone)
     if lead_id is not None:
         return "created", lead_id, True, (lead_id,)
 
-    outcome, lead_id, candidate_ids = _find_lead(cursor, canonical_phone)
+    outcome, lead_id, candidate_ids = _find_lead(cursor, phone)
     return (
         outcome if outcome != "not_found" else "ambiguous",
         lead_id,
@@ -289,7 +352,7 @@ def _insert_message(
     event: dict[str, Any],
     lead_id: int,
     sales_person_id: int | None,
-) -> None:
+) -> bool:
     cursor.execute(
         """
         INSERT INTO public.lead_messages
@@ -297,6 +360,7 @@ def _insert_message(
              message_sales_person_id)
         VALUES (%(messages)s, COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
                 %(message_lead_id)s, %(message_sales_person_id)s)
+        RETURNING 1
         """,
         {
             "messages": event.get("text"),
@@ -305,6 +369,7 @@ def _insert_message(
             "message_sales_person_id": sales_person_id,
         },
     )
+    return cursor.fetchone() is not None
 
 
 def _claim_incoming_message(
@@ -400,8 +465,8 @@ def _fallback_message_dedupe_id(event: dict[str, Any]) -> str | None:
         return None
 
     fingerprint_fields = {
-        "sender": _canonical_sender(event.get("sender")),
-        "business_phone": _canonical_sender(event.get("business_phone")),
+        "sender": event.get("sender"),
+        "business_phone": event.get("business_phone"),
         "message_type": event.get("message_type"),
         "text": event.get("text"),
         "timestamp": received_at.isoformat(),
@@ -415,42 +480,6 @@ def _fallback_message_dedupe_id(event: dict[str, Any]) -> str | None:
     )
     fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"crm:whatsapp-event-fingerprint:{fingerprint}"
-
-
-def _cancel_customer_followups(
-    cursor: Any,
-    lead_id: int,
-    provider_event_at: datetime | None,
-) -> None:
-    cursor.execute(
-        """
-        WITH cancelled_sequences AS (
-            UPDATE public.whatsapp_customer_followup_sequences
-            SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
-            WHERE lead_id = %(lead_id)s
-              AND status = 'active'
-              AND (
-                    %(provider_event_at)s IS NULL
-                    OR COALESCE(trigger_received_at, started_at)
-                        <= %(provider_event_at)s
-              )
-            RETURNING sequence_id
-        )
-        UPDATE public.whatsapp_customer_followup_stages AS stage
-        SET status = 'cancelled',
-            reason = CASE
-                WHEN %(provider_event_at)s IS NULL
-                    THEN 'unknown_inbound_event_time'
-                ELSE 'customer_replied'
-            END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE stage.sequence_id IN (
-            SELECT sequence_id FROM cancelled_sequences
-        )
-          AND stage.status IN ('pending', 'processing')
-        """,
-        {"lead_id": lead_id, "provider_event_at": provider_event_at},
-    )
 
 
 def _claim_common_reply(
@@ -584,19 +613,18 @@ def _common_reply_has_staff_revocation(claim: dict[str, Any]) -> bool:
 def _process_event(
     cursor: Any,
     event: dict[str, Any],
-) -> tuple[bool, dict[str, Any] | None]:
-    phone = _canonical_sender(event.get("sender"))
-    if phone is None:
+) -> tuple[bool, dict[str, Any] | None, bool]:
+    phone = event.get("sender")
+    if not isinstance(phone, str) or not phone:
         logger.info(
             "Ignoring WhatsApp inbound with invalid sender phone (%s)",
             mask_phone(event.get("sender")),
         )
-        return False, None
-    canonical_phone = f"+{phone}"
+        return False, None, False
 
-    business_phone = _canonical_sender(event.get("business_phone"))
-    if business_phone is not None and phone == business_phone:
-        return False, None
+    business_phone = event.get("business_phone")
+    if isinstance(business_phone, str) and phone == business_phone:
+        return False, None, False
 
     provider_message_at = _provider_message_datetime(event.get("timestamp"))
     received_at = _message_received_at(event.get("timestamp"))
@@ -649,31 +677,32 @@ def _process_event(
             )
             claimed = cursor.fetchone() is not None
         if not claimed:
-            return False, None
+            return False, None, False
     elif provider_message_at is None:
         logger.warning(
             "Verified WhatsApp event without a usable ID or event time "
             "could not be deduplicated"
         )
 
-    resolution, lead_id, created, candidate_ids = _resolve_or_create_lead(
+    resolution, lead_id, created, _candidate_ids = _resolve_or_create_lead(
         cursor,
         event,
-        canonical_phone,
+        phone,
     )
     if resolution == "ambiguous" or lead_id is None:
         logger.warning(
             "WhatsApp inbound sender identity is ambiguous; event left "
             "unlinked (%s)",
-            mask_phone(canonical_phone),
+            mask_phone(phone),
         )
-        for candidate_lead_id in candidate_ids:
-            _cancel_customer_followups(
-                cursor,
-                candidate_lead_id,
-                provider_message_at,
-            )
-        return True, None
+        return True, None, False
+    if resolution == "not_found":
+        # No canonical match and no lead created: do not store or link message
+        logger.info(
+            "WhatsApp inbound sender identity not found; event left unlinked (%s)",
+            mask_phone(phone),
+        )
+        return True, None, False
     if created:
         sales_person_id = assign_lead_and_notify(cursor, lead_id)
     else:
@@ -688,8 +717,28 @@ def _process_event(
         """,
         {"lead_id": lead_id},
     )
-    _insert_message(cursor, event, lead_id, sales_person_id)
-    _cancel_customer_followups(cursor, lead_id, provider_message_at)
+    if not created:
+        market_source_id = _whatsapp_market_source_id(cursor)
+        cursor.execute(
+            """
+            UPDATE public.leads
+            SET name = CASE
+                    WHEN NULLIF(BTRIM(name), '') IS NULL
+                    THEN NULLIF(BTRIM(%(name)s), '')
+                    ELSE name
+                END,
+                source = 'WhatsApp',
+                market_source_id = %(market_source_id)s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE lead_id = %(lead_id)s
+            """,
+            {
+                "lead_id": lead_id,
+                "name": event.get("profile_name"),
+                "market_source_id": market_source_id,
+            },
+        )
+    message_stored = _insert_message(cursor, event, lead_id, sales_person_id)
     if dedupe_id is not None:
         cursor.execute(
             """
@@ -711,18 +760,19 @@ def _process_event(
         cursor.fetchone()
 
     if (
-        sales_person_id is None
+        not created
+        or sales_person_id is None
         or message_id is None
         or is_customer_opt_out
         or not _is_within_customer_service_window(provider_message_at)
     ):
-        return True, None
+        return True, None, message_stored
 
     if not whatsapp_initial_auto_reply_enabled():
-        return True, None
+        return True, None, message_stored
 
     if not _claim_common_reply(cursor, lead_id, sales_person_id, message_id):
-        return True, None
+        return True, None, message_stored
 
     return True, {
         "lead_id": lead_id,
@@ -730,7 +780,7 @@ def _process_event(
         "phone": phone,
         "message_id": message_id,
         "customer_message_at": provider_message_at,
-    }
+    }, message_stored
 
 
 def _set_common_reply_status(lead_id: int, status: str) -> None:
@@ -1028,7 +1078,16 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
 
     body = await request.body()
     signature = request.headers.get("X-Hub-Signature-256")
-    if not _is_valid_meta_signature(body, signature, app_secret):
+    failure_reason = _meta_signature_failure_reason(
+        body,
+        signature,
+        app_secret,
+    )
+    if failure_reason is not None:
+        logger.warning(
+            "WhatsApp webhook signature rejected (reason=%s)",
+            failure_reason,
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid WhatsApp webhook signature",
@@ -1049,7 +1108,12 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
 
     events = _message_events(payload)
     if not events:
-        return {"received": True, "message_events": 0, "messages": []}
+        return {
+            "received": True,
+            "message_events": 0,
+            "stored_messages": 0,
+            "messages": [],
+        }
 
     reply_claims: list[dict[str, Any]] = []
     try:
@@ -1058,8 +1122,14 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
                 with connection.cursor() as cursor:
                     stored = 0
                     for event in events:
-                        processed, reply_claim = _process_event(cursor, event)
-                        stored += int(processed)
+                        _processed, reply_claim, message_stored = (
+                            _process_event(
+                                cursor,
+                                event,
+                            )
+                        )
+                        if message_stored:
+                            stored += 1
                         if reply_claim is not None:
                             reply_claims.append(reply_claim)
                 connection.commit()
@@ -1067,6 +1137,13 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
                 connection.rollback()
                 raise
     except Exception as error:
+        logger.error(
+            "WhatsApp webhook message processing failed "
+            "(error_type=%s, sqlstate=%s, constraint=%s)",
+            type(error).__name__,
+            getattr(error, "sqlstate", None),
+            getattr(getattr(error, "diag", None), "constraint_name", None),
+        )
         raise HTTPException(
             status_code=500,
             detail="Unable to process WhatsApp message",

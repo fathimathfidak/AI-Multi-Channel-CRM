@@ -1,6 +1,10 @@
 """Helpers for validating WhatsApp Cloud API responses."""
 
+import re
 from typing import Any
+
+
+PROVIDER_MESSAGE_ID_PATTERN = r"^[A-Za-z0-9._:-]+={0,2}$"
 
 
 def definite_provider_rejection(response: Any) -> bool:
@@ -40,11 +44,7 @@ def confirmed_provider_message_id(response: Any) -> str | None:
     if (
         not isinstance(message_id, str)
         or not 1 <= len(message_id) <= 512
-        or any(
-            not character.isascii()
-            or not (character.isalnum() or character in "._:-")
-            for character in message_id
-        )
+        or re.fullmatch(PROVIDER_MESSAGE_ID_PATTERN, message_id) is None
     ):
         return None
     return message_id

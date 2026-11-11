@@ -21,31 +21,14 @@ authorized target and record the database/server identity with the output.
   pin `search_path` to `pg_catalog`; migration-defined grants are selective.
   Verify actual ownership, ACLs, schema usage, and function execute rights
   below.
-- Revisions 18, 28, 30 and 31 do not establish a dedicated least-privilege
-  follow-up worker role or its DML grants. The worker uses `DATABASE_URL`.
-  Do not assume `consent_runtime` can execute it or that a deployed API role
-  has appropriately scoped access.
 - The disposable full-chain migration required temporary database-level
   `CREATE` for `consent_owner` to install `pgcrypto`; the grant was revoked
   immediately after migration. Verify target-version requirements before an
   approved migration. If required, grant only for that window and verify it is
   revoked afterward. This is not a permanent runtime permission.
-- The runtime readiness probe expects `WHATSAPP_FOLLOWUP_DB_ROLE` to equal
-  `current_user`; that login must be non-superuser, non-createdb,
-  non-createrole, non-BYPASSRLS, inherit `consent_runtime`, and have no
-  `CREATE` privilege on `public`, and must have `SELECT` on
-  `public.alembic_version` for the head check. It also checks `consent_owner`
-  is a non-login group role, `consent_crypto` and `pgcrypto` are owned by
-  `consent_owner`, protected consent tables have that owner, the classifier
-  has the expected owner/search path and no PUBLIC execute grant, and
-  required relations have no PUBLIC table ACL entries.
-- The worker source reads lead, assignment, user, inbound-message,
-  campaign/consent/STOP, sequence, and stage data. It claims and updates
-  follow-up stage/sequence rows; recovers manual-send attempt outcomes; and
-  inserts outgoing CRM message history. It executes
-  `public.is_whatsapp_opt_out_message`. Derive exact required columns and
-  lock privileges from the release source before designing grants. PostgreSQL
-  `SELECT ... FOR UPDATE` can require `UPDATE` privilege on locked rows.
+- The consent runtime role and migration executor are separate principals.
+  Verify their actual attributes, memberships, object ownership, and selective
+  function/table privileges before any approved migration or deployment.
 - Consent migrations are forward-only. No rollback by dropping objects or
   restoring over newer writes is implied.
 
@@ -76,8 +59,8 @@ SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolcanlogin,
 FROM pg_roles
 WHERE rolname IN (
     'consent_owner', 'consent_runtime',
-    'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
-    'REPLACE_WITH_FOLLOWUP_WORKER_LOGIN', 'REPLACE_WITH_MIGRATION_LOGIN'
+  'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
+  'REPLACE_WITH_MIGRATION_LOGIN'
 )
 ORDER BY rolname;
 
@@ -88,8 +71,8 @@ FROM pg_auth_members AS membership
 JOIN pg_roles AS member ON member.oid = membership.member
 JOIN pg_roles AS granted ON granted.oid = membership.roleid
 WHERE member.rolname IN (
-    'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
-    'REPLACE_WITH_FOLLOWUP_WORKER_LOGIN', 'REPLACE_WITH_MIGRATION_LOGIN'
+  'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
+  'REPLACE_WITH_MIGRATION_LOGIN'
 )
    OR granted.rolname IN ('consent_owner', 'consent_runtime')
 ORDER BY 1, 2;
@@ -111,8 +94,8 @@ SELECT role_name,
            AS consent_crypto_create
 FROM unnest(ARRAY[
     'consent_owner', 'consent_runtime',
-    'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
-    'REPLACE_WITH_FOLLOWUP_WORKER_LOGIN', 'REPLACE_WITH_MIGRATION_LOGIN'
+  'REPLACE_WITH_API_LOGIN', 'REPLACE_WITH_WEBHOOK_LOGIN',
+  'REPLACE_WITH_MIGRATION_LOGIN'
 ]) AS role_name
 ORDER BY role_name;
 
@@ -136,11 +119,8 @@ SELECT role_name,
        (SELECT rolcreaterole FROM pg_roles WHERE rolname = role_name)
            AS createrole,
        (SELECT rolcanlogin FROM pg_roles WHERE rolname = role_name) AS can_login,
-       (SELECT rolbypassrls FROM pg_roles WHERE rolname = role_name)
-           AS bypass_rls,
-       pg_has_role(
-           'REPLACE_WITH_FOLLOWUP_WORKER_LOGIN', role_name, 'USAGE'
-       ) AS worker_inherits_role
+         (SELECT rolbypassrls FROM pg_roles WHERE rolname = role_name)
+           AS bypass_rls
 FROM unnest(ARRAY['consent_owner', 'consent_runtime']) AS role_name;
 
 SELECT extension.extname, pg_get_userbyid(extension.extowner) AS owner,
@@ -152,9 +132,8 @@ WHERE extension.extname = 'pgcrypto';
 ```
 
 Expected: `consent_owner` is a non-login, non-superuser,
-non-createdb/non-createrole role; worker login inherits `consent_runtime`
-but not `consent_owner`; `pgcrypto` and `consent_crypto` are owned by
-`consent_owner`. Record actual output, not assumptions.
+non-createdb/non-createrole role; `pgcrypto` and `consent_crypto` are owned
+by `consent_owner`. Record actual output, not assumptions.
 
 Check `PUBLIC` explicitly: ACL `grantee = 0` denotes `PUBLIC`. Any `CREATE`
 privilege on `public` for runtime roles, unexpected `PUBLIC` privileges, or
@@ -190,60 +169,6 @@ Compare owners against the migration definitions. Consent evidence and
 protected function owners should be `consent_owner` where the migration sets
 that owner. Do not change ownership to the runtime login.
 
-### Effective worker table privileges
-
-This checks effective table-level access, not column-level sufficiency or
-whether the worker can complete every SQL statement. Include all relations
-found in the current worker SQL and any views/functions it invokes.
-
-```sql
-WITH required(relname) AS (
-    VALUES
-      ('alembic_version'),
-      ('leads'),
-      ('lead_assignments'),
-      ('users'),
-      ('lead_messages'),
-      ('whatsapp_processed_messages'),
-      ('whatsapp_consent_campaigns'),
-      ('whatsapp_consent_events'),
-      ('whatsapp_consent_global_opt_outs'),
-      ('whatsapp_customer_followup_sequences'),
-      ('whatsapp_customer_followup_stages'),
-      ('whatsapp_manual_send_attempts')
-),
-roles(role_name) AS (
-    VALUES
-      ('REPLACE_WITH_FOLLOWUP_WORKER_LOGIN'),
-      ('REPLACE_WITH_API_LOGIN'),
-      ('REPLACE_WITH_WEBHOOK_LOGIN'),
-      ('consent_runtime')
-)
-SELECT roles.role_name, required.relname,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'SELECT') AS can_select,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'INSERT') AS can_insert,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'UPDATE') AS can_update,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'DELETE') AS can_delete,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'REFERENCES') AS can_reference,
-       has_table_privilege(roles.role_name,
-           format('public.%I', required.relname), 'TRIGGER') AS can_trigger
-FROM roles CROSS JOIN required
-ORDER BY 1, 2;
-```
-
-If a listed relation does not exist in a deployment, first resolve the
-revision mismatch; do not treat a missing object as a successful privilege
-check. Use `has_column_privilege` for each statement's exact columns,
-including insert columns and `UPDATE` assignments. Reject broad `DELETE`,
-`TRIGGER`, `REFERENCES`, or unnecessary `INSERT` rights. The source does not
-provide a pre-approved grant script; do not grant the entire table set
-without a reviewed statement-to-privilege matrix.
-
 ### Function ownership, SECURITY DEFINER, and execute privileges
 
 ```sql
@@ -254,9 +179,6 @@ SELECT n.nspname AS schema_name, p.proname,
        p.proconfig AS function_settings,
        p.proacl,
        acl.grantee, acl.grantor, acl.privilege_type, acl.is_grantable,
-       has_function_privilege(
-           'REPLACE_WITH_FOLLOWUP_WORKER_LOGIN', p.oid, 'EXECUTE'
-       ) AS worker_can_execute,
        has_function_privilege(
            'consent_runtime', p.oid, 'EXECUTE'
        ) AS consent_runtime_can_execute
@@ -288,8 +210,7 @@ ORDER BY 1, 2, 3;
 
 Verify each `SECURITY DEFINER` function owner, pinned `search_path`,
 authorization checks, and exact execute grants. Any unexpected `PUBLIC
-EXECUTE` is a blocker. The worker needs only its actual classifier execute
-right; do not give it consent-owner privileges.
+EXECUTE` is a blocker.
 
 ### Triggers, dependencies, and constraints
 
@@ -328,15 +249,14 @@ ownership, indexes, and application SQL.
 
 ## DBA sign-off record
 
-| Check | Result / evidence reference | Status |
-|---|---|---|
-| Correct target, revision, and backup | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| Consent role attributes and memberships | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| Consent ownership / security-definer review | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| PUBLIC and runtime ACL review | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| Follow-up worker statement-to-privilege matrix | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| Migration executor membership and privileges | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
-| Restore rehearsal and post-migration checks | `[PENDING DBA]` | REQUIRES PRODUCTION DBA VERIFICATION |
+| Check                                        | Result / evidence reference | Status                               |
+| -------------------------------------------- | --------------------------- | ------------------------------------ |
+| Correct target, revision, and backup         | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
+| Consent role attributes and memberships      | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
+| Consent ownership / security-definer review  | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
+| PUBLIC and runtime ACL review                | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
+| Migration executor membership and privileges | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
+| Restore rehearsal and post-migration checks  | `[PENDING DBA]`             | REQUIRES PRODUCTION DBA VERIFICATION |
 
 No commands in this checklist grant privileges or modify schema. Any proposed
 role or grant change requires separate DBA review, change approval, and

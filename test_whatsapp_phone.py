@@ -121,11 +121,45 @@ def test_reviewed_canonical_identity_matches_even_when_raw_phone_is_national():
     assert match.lead_id == 42
 
 
-def test_unreviewed_explicit_international_phone_remains_ambiguous():
+def test_unreviewed_explicit_international_phone_matches():
     match = classify_lead_phone_rows(
         [(42, "+44 (0)20 7946 0018", None)],
         "+442079460018",
     )
 
+    assert match.status == "matched"
+    assert match.lead_id == 42
+
+
+def test_legacy_digits_match_webhook_sender_without_reformatting():
+    match = classify_lead_phone_rows(
+        [(42, "919876543210", None)],
+        "+919876543210",
+    )
+
+    assert match.status == "matched"
+    assert match.lead_id == 42
+
+
+def test_distinct_legacy_and_canonical_candidates_remain_ambiguous():
+    match = classify_lead_phone_rows(
+        [
+            (42, "919876543210", None),
+            (43, "+919876543210", "+919876543210"),
+        ],
+        "+919876543210",
+    )
+
     assert match.status == "ambiguous"
+    assert match.lead_id is None
+    assert match.candidate_ids == (42, 43)
+
+
+def test_stored_canonical_identity_blocks_stale_display_phone_fallback():
+    match = classify_lead_phone_rows(
+        [(42, "+14155552671", "+442079460018")],
+        "+14155552671",
+    )
+
+    assert match.status == "not_found"
     assert match.lead_id is None

@@ -7,7 +7,6 @@ from sqlalchemy.exc import IntegrityError
 import backend.main as main
 import backend.whatsapp_consent as consent
 import backend.config as config
-import backend.whatsapp_customer_followups as followups
 
 
 NOW = datetime.now(timezone.utc)
@@ -84,24 +83,6 @@ def test_canonical_whatsapp_number_matches_database_digit_format():
         "14155552671"
     )
     assert consent.canonical_whatsapp_number("١٥٥٥٠٠٠٠٠٠١") is None
-
-
-def test_worker_skips_all_processing_when_disabled(monkeypatch):
-    monkeypatch.delenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", raising=False)
-    monkeypatch.setattr(
-        followups,
-        "_due_lead_ids",
-        lambda: (_ for _ in ()).throw(AssertionError("should not scan")),
-    )
-
-    assert followups.run_whatsapp_customer_followups_job() == {
-        "due_leads_checked": 0,
-        "messages_sent": 0,
-        "skipped_or_cancelled": 0,
-        "failed_or_unknown": 0,
-        "stale_claims_recovered": 0,
-        "stale_manual_attempts_recovered": 0,
-    }
 
 
 def test_permission_requires_explicit_feature_enable(monkeypatch):
@@ -334,7 +315,8 @@ def test_campaign_creation_duplicate_constraint_returns_conflict(monkeypatch):
                 return Result(scalar=True)
             raise AssertionError(sql)
 
-    monkeypatch.setattr(consent, "engine", ConsentEngine(DuplicateConnection()))
+    monkeypatch.setattr(consent, "engine",
+                        ConsentEngine(DuplicateConnection()))
     app = TestClient(main.app)
 
     response = app.post(
@@ -796,7 +778,8 @@ def test_api_status_never_infers_permission_from_existing_leads(monkeypatch):
             if "SELECT campaign_id, status" in sql:
                 return Result(row={"campaign_id": 77, "status": "active"})
             if "FROM public.whatsapp_consent_campaigns" in sql:
-                raise AssertionError("permission lookup must fail before DB access")
+                raise AssertionError(
+                    "permission lookup must fail before DB access")
             raise AssertionError(sql)
 
     connection = StatusConnection()

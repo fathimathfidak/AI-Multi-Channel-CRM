@@ -3,8 +3,10 @@
 import argparse
 from datetime import datetime, timezone
 import getpass
+import json
 import logging
 import os
+import re
 import sys
 from typing import Any
 
@@ -21,6 +23,7 @@ from backend.lead_phone_identity import (
     lock_canonical_phone,
 )
 from backend.whatsapp_phone import canonicalize_phone
+from backend.whatsapp_webhook import receive_whatsapp_webhook
 
 
 load_dotenv()
@@ -31,6 +34,9 @@ TEST_DATABASE_NAME = "meta_lead_test_db"
 REQUEST_TIMEOUT_SECONDS = 30
 app = FastAPI(title="Meta Lead Test Webhook")
 logger = logging.getLogger("meta_lead_test")
+WHATSAPP_WEBHOOK_MARKER = re.compile(
+    rb'"object"\s*:\s*"whatsapp_business_account"'
+)
 
 # These are common field names used by lead forms. The parser below recognizes
 # them while still printing every field returned by Meta.
@@ -598,8 +604,12 @@ async def receive_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
+    body = await request.body()
+    if WHATSAPP_WEBHOOK_MARKER.search(body):
+        return await receive_whatsapp_webhook(request)
+
     try:
-        payload = await request.json()
+        payload = json.loads(body)
     except ValueError as error:
         logger.warning("Invalid Meta webhook JSON payload")
         raise HTTPException(
