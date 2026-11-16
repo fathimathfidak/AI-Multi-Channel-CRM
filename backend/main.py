@@ -37,6 +37,7 @@ from backend.facebook_integration import (
 )
 from backend.instagram_webhook import router as instagram_webhook_router
 from backend.facebook_webhook import router as facebook_webhook_router
+from backend.meta_leads_webhook import router as meta_leads_webhook_router
 from backend.business_managers import router as business_managers_router
 from backend.sales_persons import router as sales_persons_router
 from backend.sales import router as sales_router
@@ -196,6 +197,7 @@ app.include_router(facebook_admin_router)
 app.include_router(facebook_callback_router)
 app.include_router(instagram_webhook_router)
 app.include_router(facebook_webhook_router)
+app.include_router(meta_leads_webhook_router)
 app.include_router(sales_router)
 app.include_router(settings_router)
 app.include_router(staff_router)

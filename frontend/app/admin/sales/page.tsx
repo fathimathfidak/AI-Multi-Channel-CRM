@@ -7,6 +7,13 @@ const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 type StatusOption = { id: number; label: string };
 type ProductOption = { id: number; label: string | null };
 type LeadOption = { id: number; company: string | null; name: string | null };
+type SalesPipeline = {
+  total_leads: number;
+  draft_sales: number;
+  confirmed_sales: number;
+  completed_sales: number;
+  cancelled_sales: number;
+};
 
 type Sale = {
   sale_id: number;
@@ -52,6 +59,12 @@ function displayStatus(label: string) {
   return label.replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+function displaySaleStatus(id: number, label: string) {
+  if (id === 3) return "Won";
+  if (id === 4) return "Lost";
+  return displayStatus(label);
+}
+
 function authHeaders() {
   return { Authorization: `Bearer ${sessionStorage.getItem("access_token")}` };
 }
@@ -69,6 +82,9 @@ function money(value: string) {
 
 export default function AdminSales() {
   const [sales, setSales] = useState<Sale[]>([]);
+  const [salesPipeline, setSalesPipeline] = useState<SalesPipeline | null>(null);
+  const [pipelineLoading, setPipelineLoading] = useState(true);
+  const [pipelineError, setPipelineError] = useState("");
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [leads, setLeads] = useState<LeadOption[]>([]);
   const [saleStatuses, setSaleStatuses] = useState<StatusOption[]>([]);
@@ -92,6 +108,30 @@ export default function AdminSales() {
     setSales(data.sales as Sale[]);
   }
 
+  async function loadSalesPipeline() {
+    setPipelineLoading(true);
+    setPipelineError("");
+    try {
+      const response = await fetch(`${apiUrl}/admin/sales/pipeline`, {
+        headers: authHeaders(),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Sales pipeline could not be loaded.");
+      }
+      setSalesPipeline(data as SalesPipeline);
+    } catch (error) {
+      setSalesPipeline(null);
+      setPipelineError(
+        error instanceof Error
+          ? error.message
+          : "Sales pipeline could not be loaded.",
+      );
+    } finally {
+      setPipelineLoading(false);
+    }
+  }
+
   useEffect(() => {
     async function loadPageData() {
       const [salesResponse, optionsResponse] = await Promise.all([
@@ -113,6 +153,7 @@ export default function AdminSales() {
     loadPageData().catch((error: unknown) => {
       setPageError(error instanceof Error ? error.message : "Sales could not be loaded.");
     });
+    void loadSalesPipeline();
   }, []);
 
   const filteredSales = useMemo(() => {
@@ -200,6 +241,7 @@ export default function AdminSales() {
       } catch (error) {
         setPageError(error instanceof Error ? error.message : "Sales could not be refreshed.");
       }
+      void loadSalesPipeline();
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Sale could not be saved.");
     } finally {
@@ -220,17 +262,42 @@ export default function AdminSales() {
         <div>
           <p className="eyebrow">Admin workspace / Revenue</p>
           <h1>Sales</h1>
-          <p className="intro">Track completed transactions, payment progress, and customer revenue in one place.</p>
+          <p className="intro">Track sales transactions, payment progress, and customer revenue in one place.</p>
         </div>
         <button className="submit-button" type="button" onClick={openCreate}>+ Add Sale</button>
       </div>
+
+      <section className="admin-sales-pipeline" aria-labelledby="sales-pipeline-heading">
+        <div className="admin-sales-pipeline-heading">
+          <h2 id="sales-pipeline-heading">Sales Pipeline</h2>
+        </div>
+        {pipelineError ? <p className="admin-sales-pipeline-error" role="alert">{pipelineError}</p> : null}
+        {pipelineLoading ? (
+          <p className="admin-sales-pipeline-state" role="status">Loading sales pipeline...</p>
+        ) : salesPipeline ? (
+          <div className="admin-sales-pipeline-grid">
+            {[
+              { label: "Total Leads", value: salesPipeline.total_leads },
+              { label: "Draft", value: salesPipeline.draft_sales },
+              { label: "Confirmed", value: salesPipeline.confirmed_sales },
+              { label: "Won", value: salesPipeline.completed_sales },
+              { label: "Lost", value: salesPipeline.cancelled_sales },
+            ].map((metric) => (
+              <article className="admin-sales-pipeline-metric" key={metric.label}>
+                <span>{metric.label}</span>
+                <strong>{metric.value.toLocaleString("en-IN")}</strong>
+              </article>
+            ))}
+          </div>
+        ) : null}
+      </section>
 
       {notice && <p className="success-message" role="status">{notice}</p>}
       {pageError && <p className="form-error" role="alert">{pageError}</p>}
 
       <div className="sales-filter-bar" aria-label="Sales filters">
         <label className="sales-search">Search<input value={query} placeholder="Search sales, invoices, leads..." onChange={(event) => setQuery(event.target.value)} /></label>
-        <label>Sale Status<select value={saleStatus} onChange={(event) => setSaleStatus(event.target.value)}><option value="">All statuses</option>{saleStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displayStatus(status.label)}</option>)}</select></label>
+        <label>Sale Status<select value={saleStatus} onChange={(event) => setSaleStatus(event.target.value)}><option value="">All statuses</option>{saleStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displaySaleStatus(status.id, status.label)}</option>)}</select></label>
         <label>Payment Status<select value={paymentStatus} onChange={(event) => setPaymentStatus(event.target.value)}><option value="">All statuses</option>{paymentStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displayStatus(status.label)}</option>)}</select></label>
         <label>Payment Method<select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="">All methods</option>{paymentMethods.map((method) => <option key={method} value={method}>{method}</option>)}</select></label>
       </div>
@@ -243,7 +310,7 @@ export default function AdminSales() {
             {filteredSales.length === 0 ? <tr><td className="sales-empty" colSpan={15}>No sales available</td></tr> : filteredSales.map((sale) => (
               <tr key={sale.sale_id}>
                 <td className="sales-id">{sale.sale_id}</td><td>{sale.product_name || "-"}</td><td>{money(sale.cost_price)}</td><td>{sale.lead_id || "-"}</td><td>{sale.invoice_id || "-"}</td><td>{money(sale.sale_price)}</td><td>{money(sale.sale_paid)}</td><td>{money(sale.sale_due)}</td><td>{money(sale.sale_tax)}</td>
-                <td><span className={`sales-badge sale-status-${sale.sale_status}`}>{displayStatus(statusLabel(sale.sale_status, saleStatuses))}</span></td><td><span className={`sales-badge payment-status-${sale.payment_status}`}>{displayStatus(statusLabel(sale.payment_status, paymentStatuses))}</span></td><td>{sale.payment_method || "-"}</td><td className="sales-description">{sale.description || "-"}</td><td>{formatDate(sale.created_at)}</td>
+                <td><span className={`sales-badge sale-status-${sale.sale_status}`}>{displaySaleStatus(Number(sale.sale_status), statusLabel(sale.sale_status, saleStatuses))}</span></td><td><span className={`sales-badge payment-status-${sale.payment_status}`}>{displayStatus(statusLabel(sale.payment_status, paymentStatuses))}</span></td><td>{sale.payment_method || "-"}</td><td className="sales-description">{sale.description || "-"}</td><td>{formatDate(sale.created_at)}</td>
                 <td className="lead-actions"><button className="table-action" type="button" onClick={() => openEdit(sale)}>Edit</button><button className="table-action table-action-danger" type="button" onClick={() => deleteSale(sale)}>Delete</button></td>
               </tr>
             ))}
@@ -263,7 +330,7 @@ export default function AdminSales() {
             <label>Due<input type="number" min="0" step="0.01" value={form.sale_due} onChange={(event) => updateField("sale_due", event.target.value)} /></label>
             <label>Tax<input type="number" min="0" step="0.01" value={form.sale_tax} onChange={(event) => updateField("sale_tax", event.target.value)} /></label>
             <label>Discount<input type="number" min="0" step="0.01" value={form.sale_discount} onChange={(event) => updateField("sale_discount", event.target.value)} /></label>
-            <label>Sale Status<select value={form.sale_status} onChange={(event) => updateField("sale_status", event.target.value)} required><option value="">Select a status</option>{saleStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displayStatus(status.label)}</option>)}</select></label>
+            <label>Sale Status<select value={form.sale_status} onChange={(event) => updateField("sale_status", event.target.value)} required><option value="">Select a status</option>{saleStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displaySaleStatus(status.id, status.label)}</option>)}</select></label>
             <label>Payment Status<select value={form.payment_status} onChange={(event) => updateField("payment_status", event.target.value)} required><option value="">Select a status</option>{paymentStatuses.map((status) => <option key={status.id} value={String(status.id)}>{displayStatus(status.label)}</option>)}</select></label>
             <label>Payment Method<select value={form.payment_method} onChange={(event) => updateField("payment_method", event.target.value)}><option value="">Select a payment method</option><option value="Cash">Cash</option><option value="Card">Card</option><option value="UPI">UPI</option><option value="Bank Transfer">Bank Transfer</option></select></label>
             <label className="edit-message">Description<textarea value={form.description} placeholder="Add a short description" onChange={(event) => updateField("description", event.target.value)} /></label>

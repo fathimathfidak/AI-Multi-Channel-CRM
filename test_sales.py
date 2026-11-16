@@ -32,11 +32,18 @@ class Result:
     def first(self):
         return self.row or (self.rows[0] if self.rows else None)
 
+    def one(self):
+        if self.row is None:
+            raise AssertionError("Expected one result row")
+        return self.row
+
 
 class SalesConnection:
     def __init__(self):
         self.created_values = None
         self.list_sql = None
+        self.pipeline_sql = None
+        self.pipeline_parameters = None
 
     def __enter__(self):
         return self
@@ -51,6 +58,16 @@ class SalesConnection:
             return Result(row={
                 "sale_id": 25,
                 "invoice_id": parameters["invoice_id"],
+            })
+        if "/* sales_pipeline */" in sql:
+            self.pipeline_sql = sql
+            self.pipeline_parameters = parameters
+            return Result(row={
+                "total_leads": 31,
+                "draft_sales": 3,
+                "confirmed_sales": 4,
+                "completed_sales": 5,
+                "cancelled_sales": 2,
             })
         if "FROM public.sales AS s" in sql:
             self.list_sql = sql
@@ -134,6 +151,64 @@ def test_sales_list_returns_database_rows(monkeypatch):
     assert "LEFT JOIN public.products AS p ON p.product_id = s.product_id" in (
         test_engine.connection.list_sql
     )
+
+
+def test_sales_pipeline_counts_leads_and_sales_by_status(monkeypatch):
+    test_engine = SalesEngine()
+    monkeypatch.setattr(sales, "engine", test_engine)
+    main.app.dependency_overrides[sales.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).get("/admin/sales/pipeline")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_leads": 31,
+        "draft_sales": 3,
+        "confirmed_sales": 4,
+        "completed_sales": 5,
+        "cancelled_sales": 2,
+    }
+    query = test_engine.connection.pipeline_sql
+    assert "COUNT(DISTINCT l.lead_id)" in query
+    assert "FROM public.sales AS s" in query
+    assert "GROUP BY status.id" in query
+    assert "JOIN public.sale_status AS status" in query
+    assert "FILTER (WHERE sales_by_status.sale_status_id = 1)" in query
+    assert "FILTER (WHERE sales_by_status.sale_status_id = 2)" in query
+    assert "FILTER (WHERE sales_by_status.sale_status_id = 3)" in query
+    assert "FILTER (WHERE sales_by_status.sale_status_id = 4)" in query
+    assert "COUNT(DISTINCT l.lead_id)" in query
+    assert test_engine.connection.pipeline_parameters == {}
+
+
+def test_sales_pipeline_helper_applies_bounds_to_leads_and_sales():
+    test_engine = SalesEngine()
+    start_date = datetime(2026, 9, 1)
+    end_date = datetime(2026, 10, 1)
+
+    with test_engine.connect() as connection:
+        result = sales.get_sales_pipeline(
+            connection,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    assert result == {
+        "total_leads": 31,
+        "draft_sales": 3,
+        "confirmed_sales": 4,
+        "completed_sales": 5,
+        "cancelled_sales": 2,
+    }
+    query = test_engine.connection.pipeline_sql
+    assert "l.created_at >= :start_date" in query
+    assert "l.created_at < :end_date" in query
+    assert "s.created_at >= :start_date" in query
+    assert "s.created_at < :end_date" in query
+    assert test_engine.connection.pipeline_parameters == {
+        "start_date": start_date,
+        "end_date": end_date,
+    }
 
 
 def test_create_sale_generates_invoice_and_saves_admin_id(monkeypatch):

@@ -17,7 +17,6 @@ type DashboardSummary = {
   total_leads: number;
   total_sales: number;
   total_revenue: number;
-  outstanding_amount: number;
   paid_amount: number;
   total_sales_persons: number;
   total_business_managers: number;
@@ -33,6 +32,17 @@ type DashboardData = {
     end_date: string;
   };
   summary: DashboardSummary;
+  sales_pipeline: {
+    total_leads: number;
+    draft_sales: number;
+    confirmed_sales: number;
+    completed_sales: number;
+    cancelled_sales: number;
+  };
+  hot_lead: {
+    name: string | null;
+    completed_sales_count: number;
+  };
   sales_trend: Array<{ month_label: string; sales_count: number; revenue: number }>;
   leads_by_source: Array<{ source_name: string; lead_count: number }>;
   lead_conversion: {
@@ -114,9 +124,18 @@ function toDonutStyle(entries: Array<{ label: string; value: number; color: stri
   return `conic-gradient(${segments.join(", ")})`;
 }
 
+function getLocalGreeting() {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 12) return "Good Morning";
+  if (hour >= 12 && hour < 17) return "Good Afternoon";
+  if (hour >= 17 && hour < 21) return "Good Evening";
+  return "Good Night";
+}
+
 export default function AdminDashboardPage() {
   const router = useRouter();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [greeting, setGreeting] = useState("Good Morning");
   const [periodMode, setPeriodMode] = useState<"month" | "year">("year");
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
@@ -127,6 +146,22 @@ export default function AdminDashboardPage() {
     () => Array.from({ length: 7 }, (_, index) => new Date().getFullYear() - index),
     [],
   );
+
+  useEffect(() => {
+    const updateGreeting = () => setGreeting(getLocalGreeting());
+    const updateGreetingWhenVisible = () => {
+      if (document.visibilityState === "visible") updateGreeting();
+    };
+
+    updateGreeting();
+    const intervalId = window.setInterval(updateGreeting, 60_000);
+    document.addEventListener("visibilitychange", updateGreetingWhenVisible);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", updateGreetingWhenVisible);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -204,7 +239,15 @@ export default function AdminDashboardPage() {
     { label: "Total Leads", value: formatNumber(dashboard.summary.total_leads), tone: "green", icon: "users" },
     { label: "Total Sales", value: formatNumber(dashboard.summary.total_sales), tone: "blue", icon: "sales" },
     { label: "Total Revenue", value: formatCurrency(dashboard.summary.total_revenue), tone: "purple", icon: "currency" },
-    { label: "Outstanding Amount", value: formatCurrency(dashboard.summary.outstanding_amount), tone: "orange", icon: "alert" },
+    {
+      label: "Hot Lead",
+      value: dashboard.hot_lead.name || "No Hot Lead Yet",
+      detail: dashboard.hot_lead.name
+        ? `${formatNumber(dashboard.hot_lead.completed_sales_count)} completed sales`
+        : undefined,
+      tone: "orange",
+      icon: "alert",
+    },
     { label: "Paid Amount", value: formatCurrency(dashboard.summary.paid_amount), tone: "teal", icon: "currency" },
     { label: "Total Sales Persons", value: formatNumber(dashboard.summary.total_sales_persons), tone: "lavender", icon: "users" },
     { label: "Business Managers", value: formatNumber(dashboard.summary.total_business_managers), tone: "purple", icon: "users" },
@@ -259,8 +302,8 @@ export default function AdminDashboardPage() {
     <section className="admin-dashboard-page">
       <header className="admin-dashboard-header">
         <div className="admin-dashboard-intro">
-          <p className="admin-dashboard-kicker">Good Morning</p>
-          <h1>Good Morning, Admin</h1>
+          <p className="admin-dashboard-kicker">{greeting}</p>
+          <h1>{greeting}, Admin</h1>
           <p className="admin-dashboard-subtitle">Here&apos;s what&apos;s happening with your business today.</p>
         </div>
         <div className="admin-dashboard-period">
@@ -289,7 +332,10 @@ export default function AdminDashboardPage() {
 
       <div className="admin-dashboard-kpi-grid">
         {summaryCards.map((card) => (
-          <article key={card.label} className={`admin-dashboard-card admin-dashboard-kpi-card tone-${card.tone}`}>
+          <article
+            key={card.label}
+            className={`admin-dashboard-card admin-dashboard-kpi-card tone-${card.tone}${card.label === "Hot Lead" ? " admin-dashboard-hot-lead-card" : ""}`}
+          >
             <div className="admin-dashboard-kpi-icon" aria-hidden="true">
               {card.icon === "users" ? <svg viewBox="0 0 24 24"><path d="M16 19v-1a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v1" /><circle cx="10" cy="7" r="3" /><path d="M18 8a3 3 0 1 1 0 6M20 19v-1a3 3 0 0 0-2-2.8" /></svg> : null}
               {card.icon === "sales" ? <svg viewBox="0 0 24 24"><path d="M4 18h16" /><path d="M7 15V9" /><path d="M12 15V5" /><path d="M17 15v-7" /></svg> : null}
@@ -299,11 +345,49 @@ export default function AdminDashboardPage() {
             </div>
             <div className="admin-dashboard-kpi-body">
               <span>{card.label}</span>
-              <strong>{card.value}</strong>
+              <strong
+                className={
+                  card.label === "Hot Lead"
+                    ? dashboard.hot_lead.name
+                      ? "admin-dashboard-hot-lead-value"
+                      : "admin-dashboard-hot-lead-value admin-dashboard-hot-lead-value-empty"
+                    : undefined
+                }
+              >
+                {card.value}
+              </strong>
+              {"detail" in card && card.detail ? (
+                <span className="admin-dashboard-hot-lead-detail">{card.detail}</span>
+              ) : null}
             </div>
           </article>
         ))}
       </div>
+
+      <article className="admin-dashboard-card admin-dashboard-pipeline-card">
+        <div className="admin-dashboard-panel-header">
+          <div>
+            <p className="eyebrow">Sales</p>
+            <h2>Sales Pipeline</h2>
+          </div>
+        </div>
+        <div className="admin-dashboard-pipeline-scroll">
+          <ol className="admin-dashboard-pipeline-stages">
+            {[
+              { label: "New Leads", count: dashboard.sales_pipeline.total_leads, tone: "leads" },
+              { label: "Draft", count: dashboard.sales_pipeline.draft_sales, tone: "draft" },
+              { label: "Confirmed", count: dashboard.sales_pipeline.confirmed_sales, tone: "confirmed" },
+              { label: "Won", count: dashboard.sales_pipeline.completed_sales, tone: "won" },
+              { label: "Lost", count: dashboard.sales_pipeline.cancelled_sales, tone: "lost" },
+            ].map((stage) => (
+              <li className={`admin-dashboard-pipeline-stage tone-${stage.tone}`} key={stage.label}>
+                <span className="admin-dashboard-pipeline-circle">{formatNumber(stage.count)}</span>
+                <span className="admin-dashboard-pipeline-label">{stage.label}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </article>
 
       <div className="admin-dashboard-grid">
         <article className="admin-dashboard-card admin-dashboard-chart-card admin-dashboard-full-span">

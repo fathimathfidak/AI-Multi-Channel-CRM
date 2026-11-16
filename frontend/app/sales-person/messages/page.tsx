@@ -28,6 +28,135 @@ type LeadMessage = {
   sender: "You" | "Lead";
 };
 
+type WhatsAppTemplateComponent = {
+  type: string;
+  format?: string;
+  text?: string;
+  buttons?: Array<{ type: string; url?: string; text?: string }>;
+};
+
+type WhatsAppTemplate = {
+  name: string;
+  language: string;
+  category: string | null;
+  components: WhatsAppTemplateComponent[];
+};
+
+type TemplateField = {
+  key: string;
+  label: string;
+  componentType: "header" | "body" | "button";
+  parameterType: "text" | "image" | "video" | "document" | "payload";
+  count: number;
+  subType?: "url" | "quick_reply";
+  index?: string;
+};
+
+type MessageWindow = {
+  has_verified_inbound: boolean;
+  service_window_open: boolean;
+  globally_opted_out: boolean;
+};
+
+function getTemplateFields(template: WhatsAppTemplate): TemplateField[] {
+  const fields: TemplateField[] = [];
+  template.components.forEach((component, componentIndex) => {
+    const type = component.type.toUpperCase();
+    if (type === "HEADER") {
+      const format = (component.format || "TEXT").toUpperCase();
+      if (format === "TEXT") {
+        const count = component.text?.match(/\{\{\s*[^{}]+\s*\}\}/g)?.length ?? 0;
+        if (count > 0) {
+          fields.push({
+            key: `header-${componentIndex}`,
+            label: `Header text (${count} ${count === 1 ? "value" : "values"})`,
+            componentType: "header",
+            parameterType: "text",
+            count,
+          });
+        }
+      } else if (["IMAGE", "VIDEO", "DOCUMENT"].includes(format)) {
+        fields.push({
+          key: `header-${componentIndex}`,
+          label: `Header ${format.toLowerCase()} URL or ID`,
+          componentType: "header",
+          parameterType: format.toLowerCase() as "image" | "video" | "document",
+          count: 1,
+        });
+      }
+    } else if (type === "BODY") {
+      const count = component.text?.match(/\{\{\s*[^{}]+\s*\}\}/g)?.length ?? 0;
+      if (count > 0) {
+        fields.push({
+          key: `body-${componentIndex}`,
+          label: `Body text (${count} ${count === 1 ? "value" : "values"})`,
+          componentType: "body",
+          parameterType: "text",
+          count,
+        });
+      }
+    } else if (type === "BUTTONS") {
+      component.buttons?.forEach((button, buttonIndex) => {
+        const buttonType = button.type.toUpperCase();
+        if (buttonType === "QUICK_REPLY") {
+          fields.push({
+            key: `button-${buttonIndex}-quick-reply`,
+            label: `Quick reply button ${buttonIndex + 1} payload`,
+            componentType: "button",
+            parameterType: "payload",
+            count: 1,
+            subType: "quick_reply",
+            index: String(buttonIndex),
+          });
+        } else if (buttonType === "URL") {
+          const count = button.url?.match(/\{\{\s*[^{}]+\s*\}\}/g)?.length ?? 0;
+          if (count > 0) {
+            fields.push({
+              key: `button-${buttonIndex}-url`,
+              label: `URL button ${buttonIndex + 1} (${count} ${count === 1 ? "value" : "values"})`,
+              componentType: "button",
+              parameterType: "text",
+              count,
+              subType: "url",
+              index: String(buttonIndex),
+            });
+          }
+        }
+      });
+    }
+  });
+  return fields;
+}
+
+function buildTemplateComponents(
+  fields: TemplateField[],
+  values: Record<string, string>,
+) {
+  return fields.map((field) => {
+    const valuesForField = Array.from(
+      { length: field.count },
+      (_, index) => values[`${field.key}-${index}`]?.trim() ?? "",
+    );
+    const parameters = valuesForField.map((value) =>
+      field.parameterType === "text"
+        ? { type: "text", text: value }
+        : field.parameterType === "payload"
+          ? { type: "payload", payload: value }
+          : {
+              type: field.parameterType,
+              [field.parameterType]: /^https?:\/\//i.test(value)
+                ? { link: value }
+                : { id: value },
+            },
+    );
+    return {
+      type: field.componentType,
+      ...(field.subType ? { sub_type: field.subType, index: field.index } : {}),
+      parameters,
+    };
+  });
+}
+
 function formatDate(value: string) {
   const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`;
   return new Intl.DateTimeFormat("en-US", {
@@ -52,27 +181,73 @@ export default function SalesPersonMessages() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
+  const [messageWindow, setMessageWindow] = useState<MessageWindow | null>(null);
+  const [messageWindowError, setMessageWindowError] = useState("");
+  const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
+  const [templatesError, setTemplatesError] = useState("");
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState("");
+  const [templateValues, setTemplateValues] = useState<Record<string, string>>({});
+  const [sendMode, setSendMode] = useState<"text" | "template">("text");
   const selectedLeadIdRef = useRef<number | null>(null);
   const selectedLead = leads?.find((lead) => lead.lead_id === selectedLeadId);
+  const selectedTemplate = templates.find(
+    (template) => `${template.name}:${template.language}` === selectedTemplateKey,
+  );
+  const selectedTemplateFields = selectedTemplate
+    ? getTemplateFields(selectedTemplate)
+    : [];
+  const templateValuesComplete = selectedTemplateFields.every((field) =>
+    Array.from(
+      { length: field.count },
+      (_, index) => templateValues[`${field.key}-${index}`]?.trim(),
+    ).every(Boolean),
+  );
+  const templateMessagingAllowed = Boolean(
+    selectedTemplate
+    && messageWindow?.has_verified_inbound
+    && !messageWindow.globally_opted_out
+    && templateValuesComplete,
+  );
 
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const message = draft.trim();
-    if (!selectedLead || !message || sending) return;
+    if (!selectedLead || sending) return;
+    if (
+      sendMode === "text"
+      && (!message || !messageWindow?.service_window_open)
+    ) return;
+    if (
+      sendMode === "template"
+      && (
+        !templateMessagingAllowed
+      )
+    ) return;
 
     const sendingLeadId = selectedLead.lead_id;
     setSending(true);
     setSendError("");
     try {
       const response = await fetch(
-        `${apiUrl}/staff/sales-person/leads/${sendingLeadId}/messages`,
+        `${apiUrl}/staff/sales-person/leads/${sendingLeadId}/messages${sendMode === "template" ? "/template" : ""}`,
         {
           method: "POST",
           headers: {
             Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ message }),
+          body: JSON.stringify(
+            sendMode === "template" && selectedTemplate
+              ? {
+                  template_name: selectedTemplate.name,
+                  template_language: selectedTemplate.language,
+                  components: buildTemplateComponents(
+                    selectedTemplateFields,
+                    templateValues,
+                  ),
+                }
+              : { message },
+          ),
         },
       );
       if (!response.ok) {
@@ -90,6 +265,7 @@ export default function SalesPersonMessages() {
         setMessages((current) => [...(current ?? []), sentMessage]);
       }
       setDraft("");
+      setTemplateValues({});
     } catch (error) {
       setSendError(
         error instanceof Error && error.message
@@ -194,6 +370,92 @@ export default function SalesPersonMessages() {
     };
   }, [selectedLeadId]);
 
+  useEffect(() => {
+    if (selectedLeadId === null) return;
+    let ignore = false;
+    const token = sessionStorage.getItem("access_token");
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const loadMessageWindow = async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/staff/sales-person/leads/${selectedLeadId}/message-window`,
+          { headers },
+        );
+        if (!response.ok) throw new Error();
+        const data = (await response.json()) as MessageWindow;
+        if (!ignore) {
+          setMessageWindow(data);
+          setMessageWindowError("");
+          setSendMode(data.service_window_open ? "text" : "template");
+        }
+      } catch {
+        if (!ignore) {
+          setMessageWindow(null);
+          setMessageWindowError("Messaging availability could not be checked.");
+        }
+      }
+    };
+
+    const loadTemplates = async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/staff/sales-person/leads/${selectedLeadId}/whatsapp-templates`,
+          { headers },
+        );
+        if (!response.ok) {
+          const errorBody = (await response.json().catch(() => null)) as {
+            detail?: unknown;
+          } | null;
+          throw new Error(
+            typeof errorBody?.detail === "string"
+              ? errorBody.detail
+              : "Approved templates could not be loaded.",
+          );
+        }
+        const data = (await response.json()) as {
+          templates: WhatsAppTemplate[];
+        };
+        if (!ignore) {
+          setTemplates(data.templates);
+          setTemplatesError("");
+          setSelectedTemplateKey((current) =>
+            data.templates.some(
+              (template) => `${template.name}:${template.language}` === current,
+            )
+              ? current
+              : data.templates.length > 0
+                ? `${data.templates[0].name}:${data.templates[0].language}`
+                : "",
+          );
+        }
+      } catch (error) {
+        if (!ignore) {
+          setTemplates([]);
+          setSelectedTemplateKey("");
+          setTemplatesError(
+            error instanceof Error && error.message
+              ? error.message
+              : "Approved templates could not be loaded.",
+          );
+        }
+      }
+    };
+
+    void loadMessageWindow();
+    void loadTemplates();
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadMessageWindow();
+    }, 30000);
+    const refreshOnFocus = () => void loadMessageWindow();
+    window.addEventListener("focus", refreshOnFocus);
+    return () => {
+      ignore = true;
+      window.clearInterval(refreshInterval);
+      window.removeEventListener("focus", refreshOnFocus);
+    };
+  }, [selectedLeadId]);
+
   return (
     <section className="staff-content staff-messages-page">
       <div className="staff-page-heading">
@@ -224,6 +486,13 @@ export default function SalesPersonMessages() {
                     setMessages(null);
                     setMessagesError("");
                     setSendError("");
+                    setMessageWindow(null);
+                    setMessageWindowError("");
+                    setTemplates([]);
+                    setTemplatesError("");
+                    setSelectedTemplateKey("");
+                    setTemplateValues({});
+                    setSendMode("text");
                     selectedLeadIdRef.current = lead.lead_id;
                     setSelectedLeadId(lead.lead_id);
                   }}
@@ -298,17 +567,109 @@ export default function SalesPersonMessages() {
               <span>Select a lead to view its messages.</span>
             </div>
           )}
+          {messageWindowError && (
+            <p className="staff-chat-send-error" role="alert">{messageWindowError}</p>
+          )}
+          {messageWindow?.globally_opted_out && (
+            <p className="staff-chat-send-error" role="alert">
+              The customer has opted out of WhatsApp messages.
+            </p>
+          )}
+          {messageWindow && !messageWindow.has_verified_inbound && (
+            <p className="staff-chat-send-error" role="alert">
+              A verified customer message is required before sending.
+            </p>
+          )}
+          {sendMode === "template" && selectedLead && (
+            <div className="staff-template-composer">
+              {templates.length > 0 ? (
+                <>
+                  <label>
+                    Approved WhatsApp template
+                    <select
+                      value={selectedTemplateKey}
+                      disabled={sending}
+                      onChange={(event) => {
+                        setSelectedTemplateKey(event.target.value);
+                        setTemplateValues({});
+                      }}
+                    >
+                      {templates.map((template) => (
+                        <option
+                          key={`${template.name}:${template.language}`}
+                          value={`${template.name}:${template.language}`}
+                        >
+                          {template.name} ({template.language})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {selectedTemplate?.components
+                    .filter((component) => component.text)
+                    .map((component, index) => (
+                      <p className="staff-template-preview" key={`${component.type}-${index}`}>
+                        {component.text}
+                      </p>
+                    ))}
+                  {selectedTemplateFields.map((field) =>
+                    Array.from({ length: field.count }, (_, index) => (
+                      <label key={`${field.key}-${index}`}>
+                        {field.label}{field.count > 1 ? ` ${index + 1}` : ""}
+                        <input
+                          type="text"
+                          value={templateValues[`${field.key}-${index}`] ?? ""}
+                          maxLength={1024}
+                          disabled={sending}
+                          onChange={(event) =>
+                            setTemplateValues((current) => ({
+                              ...current,
+                              [`${field.key}-${index}`]: event.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                    )),
+                  )}
+                  {selectedTemplate && selectedTemplateFields.length === 0 && (
+                    <p className="staff-template-preview">
+                      This template has no parameters.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="staff-template-preview" role="status">
+                  {templatesError || "No approved WhatsApp templates are available."}
+                </p>
+              )}
+            </div>
+          )}
           <form className="staff-chat-composer" onSubmit={sendMessage}>
-            <input
-              type="text"
-              aria-label="Message"
-              placeholder="Write a message"
-              value={draft}
-              maxLength={4096}
-              disabled={!selectedLead || sending}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-            <button type="submit" disabled={!selectedLead || !draft.trim() || sending}>
+            {sendMode === "text" && (
+              <input
+                type="text"
+                aria-label="Message"
+                placeholder="Write a message"
+                value={draft}
+                maxLength={4096}
+                disabled={
+                  !selectedLead
+                  || sending
+                  || !messageWindow?.service_window_open
+                  || !messageWindow.has_verified_inbound
+                  || messageWindow.globally_opted_out
+                }
+                onChange={(event) => setDraft(event.target.value)}
+              />
+            )}
+            <button
+              type="submit"
+              disabled={
+                !selectedLead
+                || sending
+                || (sendMode === "text" && (!draft.trim() || !messageWindow?.service_window_open))
+                || (sendMode === "template" && !templateMessagingAllowed)
+              }
+            >
               {sending ? "Sending..." : "Send"}
             </button>
           </form>

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -48,6 +49,11 @@ LEAD = {
 }
 
 
+@pytest.fixture(autouse=True)
+def configure_whatsapp_graph_version(monkeypatch):
+    monkeypatch.setenv("WHATSAPP_GRAPH_API_VERSION", "v23.0")
+
+
 class Result:
     def __init__(self, rows=None, row=None, scalar=None):
         self.rows = rows or []
@@ -89,6 +95,7 @@ class StaffConnection:
             datetime.now(timezone.utc) - timedelta(minutes=5)
         )
         self.manual_service_window_open = True
+        self.manual_globally_opted_out = False
         self.manual_inbound_lead_id = 101
         self.manual_inbound_verified = True
         self.manual_inbound_sender_matches = True
@@ -196,6 +203,40 @@ class StaffConnection:
                 else []
             )
             return Result(rows=campaign)
+        if (
+            "SELECT sequence_id" in sql
+            and "WHERE trigger_message_id = :trigger_message_id" in sql
+        ):
+            sequence = next(
+                (
+                    row for row in self.followup_sequences
+                    if row["trigger_message_id"]
+                    == params["trigger_message_id"]
+                ),
+                None,
+            )
+            return Result(row=(sequence["sequence_id"],) if sequence else None)
+        if (
+            "SELECT EXISTS" in sql
+            and "whatsapp_manual_send_attempts" in sql
+        ):
+            return Result(scalar=False)
+        if (
+            "SELECT EXISTS" in sql
+            and "whatsapp_customer_followup_sequences" in sql
+            and "started_at > :accepted_at" in sql
+        ):
+            return Result(scalar=any(
+                sequence["lead_id"] == params["lead_id"]
+                and sequence["status"] == "active"
+                and sequence["started_at"] > params["accepted_at"]
+                for sequence in self.followup_sequences
+            ))
+        if (
+            "SELECT EXISTS" in sql
+            and "whatsapp_processed_messages" in sql
+        ):
+            return Result(scalar=self.inbound_arrived_during_attempt)
         if "user_row.status AS user_status" in sql:
             if not self.followup_assignment_eligible:
                 return Result()
@@ -214,36 +255,7 @@ class StaffConnection:
             })
         if "SELECT :latest_inbound >" in sql:
             return Result(scalar=self.followup_service_window)
-        if (
-            "SELECT sequence_id, started_at" in sql
-            and "whatsapp_customer_followup_sequences" in sql
-        ):
-            active = [
-                sequence for sequence in self.followup_sequences
-                if sequence["status"] == "active"
-            ]
-            return Result(rows=active)
-        if (
-            "INSERT INTO public.whatsapp_customer_followup_sequences" in sql
-        ):
-            if any(
-                sequence["trigger_message_id"] == params["trigger_message_id"]
-                for sequence in self.followup_sequences
-            ):
-                return Result()
-            sequence = {
-                "sequence_id": self.next_sequence_id,
-                "lead_id": params["lead_id"],
-                "sales_person_id": params["sales_person_id"],
-                "campaign_id": params["campaign_id"],
-                "trigger_message_id": params["trigger_message_id"],
-                "started_at": params["accepted_at"],
-                "status": "cancelled",
-            }
-            self.next_sequence_id += 1
-            self.followup_sequences.append(sequence)
-            return Result(rows=[{"sequence_id": sequence["sequence_id"]}])
-        if "WITH cancelled_sequences AS" in sql:
+        if "WITH active_sequences AS" in sql:
             cancelled_ids = {
                 sequence["sequence_id"]
                 for sequence in self.followup_sequences
@@ -259,8 +271,38 @@ class StaffConnection:
                     and stage["status"] in {"pending", "processing"}
                 ):
                     stage["status"] = "cancelled"
-                    stage["reason"] = "replaced_by_manual_message"
+                    stage["reason"] = "replaced_by_new_outbound"
             return Result()
+        if (
+            "UPDATE public.whatsapp_customer_followup_sequences" in sql
+            and "SET status = 'cancelled'" in sql
+        ):
+            for sequence in self.followup_sequences:
+                if (
+                    sequence["lead_id"] == params["lead_id"]
+                    and sequence["status"] == "active"
+                ):
+                    sequence["status"] = "cancelled"
+            return Result()
+        if (
+            "INSERT INTO public.whatsapp_customer_followup_sequences" in sql
+        ):
+            if any(
+                sequence["trigger_message_id"] == params["trigger_message_id"]
+                for sequence in self.followup_sequences
+            ):
+                return Result()
+            sequence = {
+                "sequence_id": self.next_sequence_id,
+                "lead_id": params["lead_id"],
+                "sales_person_id": params["sales_person_id"],
+                "trigger_message_id": params["trigger_message_id"],
+                "started_at": params["accepted_at"],
+                "status": "active",
+            }
+            self.next_sequence_id += 1
+            self.followup_sequences.append(sequence)
+            return Result(rows=[{"sequence_id": sequence["sequence_id"]}])
         if (
             "UPDATE public.whatsapp_customer_followup_sequences" in sql
             and "SET status = 'active'" in sql
@@ -277,15 +319,17 @@ class StaffConnection:
                 return Result(rows=[{"sequence_id": params["sequence_id"]}])
             return Result()
         if "INSERT INTO public.whatsapp_customer_followup_stages" in sql:
+            if any(
+                stage["sequence_id"] == params["sequence_id"]
+                and stage["stage"] == params["stage"]
+                for stage in self.followup_stages
+            ):
+                return Result()
             stage = {
                 "sequence_id": params["sequence_id"],
                 "stage": params["stage"],
                 "status": "pending",
-                "accepted_at": params["accepted_at"],
-                "delay_minutes": params["delay_minutes"],
-                "due_at": params["accepted_at"] + timedelta(
-                    minutes=params["delay_minutes"]
-                ),
+                "due_at": params["due_at"],
             }
             self.followup_stages.append(stage)
             return Result()
@@ -311,12 +355,14 @@ class StaffConnection:
                     return Result(row={
                         "phone": self.manual_phone,
                         "canonical_phone": self.manual_canonical_phone,
+                        "globally_opted_out": self.manual_globally_opted_out,
                         "latest_inbound_at": None,
                         "service_window_open": False,
                     })
                 return Result(row={
                     "phone": self.manual_phone,
                     "canonical_phone": self.manual_canonical_phone,
+                    "globally_opted_out": self.manual_globally_opted_out,
                     "latest_inbound_at": self.manual_latest_inbound_at,
                     "service_window_open": self.manual_service_window_open,
                 })
@@ -336,6 +382,10 @@ class StaffConnection:
                     "messages": "Hello CRM",
                     "message_datetime": datetime(2026, 9, 15, 10, 0),
                 }]
+                rows.extend({
+                    "messages": message["message"],
+                    "message_datetime": message["message_datetime"],
+                } for message in self.inserted_messages)
             elif not rows:
                 rows = [{"messages": None, "message_datetime": None}]
             return Result(rows=rows)
@@ -613,7 +663,7 @@ def test_sales_person_cannot_read_or_reply_to_another_sales_person_lead(
     assert calls == []
 
 
-def test_sales_person_reply_sends_without_scheduling_followups(monkeypatch):
+def test_sales_person_reply_schedules_followups_after_acceptance(monkeypatch):
     engine = StaffEngine()
     monkeypatch.setattr(staff, "engine", engine)
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "phone-number-id")
@@ -652,12 +702,35 @@ def test_sales_person_reply_sends_without_scheduling_followups(monkeypatch):
     assert engine.connection.inserted_message["sales_person_id"] == 22
     assert engine.connection.inserted_message["message_datetime"] is not None
     assert engine.connection.manual_attempt["status"] == "accepted"
+    assert engine.connection.manual_attempt["message_type"] == "text"
+    assert engine.connection.manual_attempt["template_name"] is None
+    assert engine.connection.manual_attempt["template_language"] is None
+    assert engine.connection.manual_attempt["template_components"] is None
     assert engine.connection.manual_attempt["provider_message_id"] == (
         "wamid.manual-1="
     )
-    assert response.json()["follow_up_scheduled"] is False
+    assert response.json()["follow_up_scheduled"] is True
     assert not hasattr(engine.connection, "inserted_sequence")
     assert not hasattr(engine.connection, "inserted_stage")
+
+    conversation = TestClient(main.app).get(
+        "/staff/sales-person/leads/101/messages",
+    )
+    assert conversation.status_code == 200
+    assert conversation.json()["messages"] == [
+        {
+            "message": "Hello CRM",
+            "message_datetime": "2026-09-15T10:00:00",
+            "is_outgoing": False,
+            "sender": "Lead",
+        },
+        {
+            "message": "Thanks for reaching out",
+            "message_datetime": response.json()["message_datetime"],
+            "is_outgoing": True,
+            "sender": "You",
+        },
+    ]
 
 
 def test_manual_message_requires_latest_verified_inbound_inside_window(
@@ -695,14 +768,66 @@ def test_manual_message_requires_latest_verified_inbound_inside_window(
     assert "message.signature_verified IS TRUE" in (
         engine.connection.manual_identity_sql
     )
-    assert "message.sender_e164 = CASE" in (
+    assert "COALESCE(lead.canonical_phone, lead.phone)" in (
         engine.connection.manual_identity_sql
     )
-    assert "THEN regexp_replace(lead.canonical_phone" in (
+    assert "regexp_replace(" in engine.connection.manual_identity_sql
+    assert "whatsapp_consent_global_opt_outs AS opt_out" in (
         engine.connection.manual_identity_sql
     )
-    assert "ELSE lead.phone" in engine.connection.manual_identity_sql
     assert "INTERVAL '24 hours'" in engine.connection.manual_identity_sql
+
+
+def test_manual_message_matches_verified_inbound_to_formatted_legacy_phone(
+    monkeypatch,
+):
+    engine = StaffEngine()
+    engine.connection.manual_phone = "+1 (415) 555-2671"
+    engine.connection.manual_canonical_phone = None
+    calls = configure_manual_followup_send(
+        monkeypatch,
+        engine,
+        [datetime.now(timezone.utc)],
+    )
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).post(
+        "/staff/sales-person/leads/101/messages",
+        json={"message": "Thanks for reaching out"},
+    )
+
+    assert response.status_code == 200
+    assert calls[0][1]["json"]["to"] == "14155552671"
+    assert "COALESCE(lead.canonical_phone, lead.phone)" in (
+        engine.connection.manual_identity_sql
+    )
+    assert engine.connection.inserted_message["lead_id"] == 101
+    assert engine.connection.manual_attempt["recipient_phone"] == "14155552671"
+
+
+def test_manual_message_blocks_global_whatsapp_opt_out(monkeypatch):
+    engine = StaffEngine()
+    engine.connection.manual_globally_opted_out = True
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "phone-number-id")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "access-token")
+    calls = []
+    monkeypatch.setattr(
+        staff.requests,
+        "post",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).post(
+        "/staff/sales-person/leads/101/messages",
+        json={"message": "Thanks for reaching out"},
+    )
+
+    assert response.status_code == 409
+    assert "opted out" in response.json()["detail"]
+    assert calls == []
+    assert engine.connection.manual_attempt is None
 
 
 @pytest.mark.parametrize("lead_id", [101, 105])
@@ -758,7 +883,9 @@ def test_manual_message_sends_to_raw_phone_when_identity_is_unreviewed(
     assert calls[0][1]["json"]["to"] == raw_phone
     assert engine.connection.manual_attempt["phone_e164"] is None
     assert engine.connection.manual_attempt["recipient_phone"] == raw_phone
-    assert "ELSE lead.phone" in engine.connection.manual_identity_sql
+    assert "COALESCE(lead.canonical_phone, lead.phone)" in (
+        engine.connection.manual_identity_sql
+    )
 
 
 @pytest.mark.parametrize(
@@ -887,7 +1014,7 @@ def test_manual_message_rejects_incorrectly_associated_or_unverified_inbound(
     )
 
 
-def test_manual_message_does_not_schedule_followups(
+def test_confirmed_manual_message_schedules_two_followup_stages(
     monkeypatch,
 ):
     engine = StaffEngine()
@@ -904,18 +1031,23 @@ def test_manual_message_does_not_schedule_followups(
     )
 
     assert response.status_code == 200
-    assert response.json()["follow_up_scheduled"] is False
+    assert response.json()["follow_up_scheduled"] is True
     assert response.json()["message"] == "Thanks for reaching out"
     assert calls[0][1]["json"]["text"]["body"] == "Thanks for reaching out"
     assert connection.inserted_message["message"].endswith(
         "Thanks for reaching out"
     )
-    assert connection.followup_sequences == []
-    assert connection.followup_stages == []
-    assert not any(
-        "whatsapp_customer_followup" in sql
-        for sql in connection.executed_statements
+    assert len(connection.followup_sequences) == 1
+    assert connection.followup_sequences[0]["status"] == "active"
+    assert connection.followup_sequences[0]["trigger_message_id"] == (
+        "wamid.manual-1"
     )
+    assert [
+        stage["due_at"] for stage in connection.followup_stages
+    ] == [
+        accepted_at + timedelta(hours=24),
+        accepted_at + timedelta(hours=48),
+    ]
 
 
 def test_second_manual_message_replaces_sequence_from_its_acceptance_time(
@@ -945,13 +1077,24 @@ def test_second_manual_message_replaces_sequence_from_its_acceptance_time(
 
     assert first.status_code == second.status_code == 200
     assert len(calls) == 2
-    assert first.json()["follow_up_scheduled"] is False
-    assert second.json()["follow_up_scheduled"] is False
-    assert connection.followup_sequences == []
-    assert connection.followup_stages == []
+    assert first.json()["follow_up_scheduled"] is True
+    assert second.json()["follow_up_scheduled"] is True
+    assert [sequence["status"] for sequence in connection.followup_sequences] == [
+        "cancelled",
+        "active",
+    ]
+    assert [
+        (stage["status"], stage.get("reason"))
+        for stage in connection.followup_stages
+    ] == [
+        ("cancelled", "replaced_by_new_outbound"),
+        ("cancelled", "replaced_by_new_outbound"),
+        ("pending", None),
+        ("pending", None),
+    ]
 
 
-def test_confirmed_manual_message_leaves_existing_sequence_untouched(
+def test_confirmed_manual_message_replaces_existing_sequence(
     monkeypatch,
 ):
     engine = StaffEngine()
@@ -977,9 +1120,14 @@ def test_confirmed_manual_message_leaves_existing_sequence_untouched(
     )
 
     assert response.status_code == 200
-    assert response.json()["follow_up_scheduled"] is False
-    assert connection.followup_sequences[0]["status"] == "active"
+    assert response.json()["follow_up_scheduled"] is True
+    assert [sequence["status"] for sequence in connection.followup_sequences] == [
+        "cancelled",
+        "active",
+    ]
     assert [stage["status"] for stage in connection.followup_stages] == [
+        "cancelled",
+        "cancelled",
         "pending",
         "pending",
     ]
@@ -1131,7 +1279,7 @@ def test_admin_reconciliation_records_late_manual_acceptance_idempotently(
     ]
 
 
-def test_late_manual_acceptance_does_not_create_a_followup_sequence(
+def test_late_manual_acceptance_creates_a_followup_sequence(
     monkeypatch,
 ):
     engine = StaffEngine()
@@ -1168,12 +1316,70 @@ def test_late_manual_acceptance_does_not_create_a_followup_sequence(
     )
 
     assert response.status_code == 200
-    assert response.json()["follow_up_scheduled"] is False
+    assert response.json()["follow_up_scheduled"] is True
     assert connection.manual_attempt["status"] == "accepted"
     assert connection.manual_attempt["provider_message_id"] == provider_id
     assert len(connection.inserted_messages) == 1
+    assert len(connection.followup_sequences) == 1
+    assert connection.followup_sequences[0]["trigger_message_id"] == provider_id
+    assert [stage["due_at"] for stage in connection.followup_stages] == [
+        accepted_at + timedelta(hours=24),
+        accepted_at + timedelta(hours=48),
+    ]
+
+
+def test_uncertain_send_reconciliation_schedules_once(monkeypatch):
+    engine = StaffEngine()
+    accepted_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    response = SimpleNamespace(ok=True, json=lambda: {"messages": [{}]})
+    configure_manual_followup_send(
+        monkeypatch,
+        engine,
+        [accepted_at],
+        responses=[response],
+    )
+    client = TestClient(main.app)
+
+    uncertain = client.post(
+        "/staff/sales-person/leads/101/messages",
+        json={"message": "Delivery confirmation pending"},
+    )
+    connection = engine.connection
+    attempt_id = connection.manual_attempt["attempt_id"]
+    assert uncertain.status_code == 502
+    assert connection.manual_attempt["status"] == "unknown"
     assert connection.followup_sequences == []
     assert connection.followup_stages == []
+
+    monkeypatch.setattr(staff, "datetime", datetime)
+    monkeypatch.setitem(
+        main.app.dependency_overrides,
+        staff.admin_user,
+        lambda: {"user_id": 1, "user_type_id": 1, "status": 1},
+    )
+    reconciliation = {
+        "outcome": "accepted",
+        "evidence_reference": "meta-export/uncertain-attempt-1",
+        "provider_message_id": "wamid.uncertain-reconciled-1",
+        "accepted_at": accepted_at.isoformat(),
+    }
+    reconciled = client.post(
+        f"/admin/whatsapp/manual-send-attempts/{attempt_id}/reconcile",
+        json=reconciliation,
+    )
+    duplicate = client.post(
+        f"/admin/whatsapp/manual-send-attempts/{attempt_id}/reconcile",
+        json=reconciliation,
+    )
+
+    assert reconciled.status_code == duplicate.status_code == 200
+    assert reconciled.json()["follow_up_scheduled"] is True
+    assert duplicate.json()["follow_up_scheduled"] is False
+    assert len(connection.followup_sequences) == 1
+    assert len(connection.followup_stages) == 2
+    assert connection.followup_sequences[0]["trigger_message_id"] == (
+        "wamid.uncertain-reconciled-1"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1187,7 +1393,7 @@ def test_late_manual_acceptance_does_not_create_a_followup_sequence(
         "inbound_during_attempt",
     ],
 )
-def test_confirmed_manual_message_does_not_modify_existing_sequence(
+def test_confirmed_manual_message_schedules_independent_of_future_send_gates(
     monkeypatch, gate
 ):
     engine = StaffEngine()
@@ -1224,16 +1430,29 @@ def test_confirmed_manual_message_does_not_modify_existing_sequence(
 
     assert response.status_code == 200
     assert connection.inserted_message["message"].endswith("Manual reply")
-    assert response.json()["follow_up_scheduled"] is False
-    assert len(connection.followup_sequences) == 1
-    assert connection.followup_sequences[0]["status"] == "active"
-    assert [stage["status"] for stage in connection.followup_stages] == [
-        "pending",
-        "pending",
-    ]
+    should_schedule = gate != "inbound_during_attempt"
+    assert response.json()["follow_up_scheduled"] is should_schedule
+    if should_schedule:
+        assert [sequence["status"] for sequence in connection.followup_sequences] == [
+            "cancelled",
+            "active",
+        ]
+        assert [stage["status"] for stage in connection.followup_stages] == [
+            "cancelled",
+            "cancelled",
+            "pending",
+            "pending",
+        ]
+    else:
+        assert len(connection.followup_sequences) == 1
+        assert connection.followup_sequences[0]["status"] == "active"
+        assert [stage["status"] for stage in connection.followup_stages] == [
+            "pending",
+            "pending",
+        ]
 
 
-def test_unknown_inbound_timestamp_prevents_manual_followup_scheduling(
+def test_missing_inbound_timestamp_does_not_block_manual_followup_scheduling(
     monkeypatch,
 ):
     engine = StaffEngine()
@@ -1248,9 +1467,9 @@ def test_unknown_inbound_timestamp_prevents_manual_followup_scheduling(
     )
 
     assert response.status_code == 200
-    assert response.json()["follow_up_scheduled"] is False
-    assert connection.followup_sequences == []
-    assert connection.followup_stages == []
+    assert response.json()["follow_up_scheduled"] is True
+    assert len(connection.followup_sequences) == 1
+    assert len(connection.followup_stages) == 2
 
 
 def test_customer_reply_during_manual_send_prevents_followup_scheduling(
@@ -1319,6 +1538,201 @@ def test_consent_token_is_sent_manually_but_not_persisted(monkeypatch):
     assert token not in persisted
     assert token not in response.text
     assert calls[0][1]["json"]["text"]["body"] == message
+
+
+def test_sales_person_template_send_works_outside_window_and_is_audited(
+    monkeypatch,
+):
+    engine = StaffEngine()
+    engine.connection.manual_service_window_open = False
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "phone-number-id")
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "business-account-id")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "unit-test-token")
+    template = {
+        "name": "appointment_notice",
+        "language": "en_US",
+        "status": "APPROVED",
+        "category": "UTILITY",
+        "components": [
+            {"type": "BODY", "text": "Hi {{1}}, your appointment is {{2}}."}
+        ],
+    }
+    calls = []
+
+    class TemplateResponse:
+        ok = True
+
+        @staticmethod
+        def json():
+            return {"data": [template]}
+
+    class SendResponse:
+        ok = True
+
+        @staticmethod
+        def json():
+            return {"messages": [{"id": "wamid.approved-template-1"}]}
+
+    def fake_get(url, **kwargs):
+        calls.append(("get", url, kwargs))
+        return TemplateResponse()
+
+    def fake_post(url, **kwargs):
+        calls.append(("post", url, kwargs))
+        return SendResponse()
+
+    monkeypatch.setattr(staff.requests, "get", fake_get)
+    monkeypatch.setattr(staff.requests, "post", fake_post)
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).post(
+        "/staff/sales-person/leads/101/messages/template",
+        json={
+            "template_name": "appointment_notice",
+            "template_language": "en_US",
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": "Aisha"},
+                        {"type": "text", "text": "tomorrow"},
+                    ],
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["message"] == (
+        "WhatsApp template: appointment_notice (en_US)"
+    )
+    assert engine.connection.manual_attempt["message_type"] == "template"
+    assert engine.connection.manual_attempt["template_name"] == (
+        "appointment_notice"
+    )
+    assert engine.connection.manual_attempt["template_language"] == "en_US"
+    assert json.loads(
+        engine.connection.manual_attempt["template_components"]
+    ) == [{
+        "type": "body",
+        "parameters": [
+            {"type": "text", "text": "Aisha"},
+            {"type": "text", "text": "tomorrow"},
+        ],
+    }]
+    assert engine.connection.manual_attempt["status"] == "accepted"
+    sent_payload = next(call[2]["json"] for call in calls if call[0] == "post")
+    assert sent_payload["type"] == "template"
+    assert sent_payload["template"]["name"] == "appointment_notice"
+    assert sent_payload["template"]["language"] == {"code": "en_US"}
+    assert sent_payload["template"]["components"][0]["parameters"][1] == {
+        "type": "text",
+        "text": "tomorrow",
+    }
+    assert engine.connection.inserted_message["message"].endswith(
+        "WhatsApp template: appointment_notice (en_US)"
+    )
+
+
+def test_sales_person_template_catalog_returns_only_approved_templates(
+    monkeypatch,
+):
+    engine = StaffEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "business-account-id")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "unit-test-token")
+    monkeypatch.setitem(
+        main.app.dependency_overrides,
+        staff.sales_person_user,
+        lambda: SALES,
+    )
+
+    class TemplateResponse:
+        ok = True
+
+        @staticmethod
+        def json():
+            return {
+                "data": [
+                    {
+                        "name": "approved_one",
+                        "language": "en",
+                        "status": "APPROVED",
+                        "components": [],
+                    },
+                    {
+                        "name": "pending_one",
+                        "language": "en",
+                        "status": "PENDING",
+                        "components": [],
+                    },
+                ]
+            }
+
+    monkeypatch.setattr(
+        staff.requests,
+        "get",
+        lambda *_args, **_kwargs: TemplateResponse(),
+    )
+
+    response = TestClient(main.app).get(
+        "/staff/sales-person/leads/101/whatsapp-templates"
+    )
+
+    assert response.status_code == 200
+    assert [item["name"] for item in response.json()["templates"]] == [
+        "approved_one"
+    ]
+
+
+def test_missing_meta_template_permission_fails_safely(monkeypatch):
+    engine = StaffEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "business-account-id")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "unit-test-token")
+    monkeypatch.setitem(
+        main.app.dependency_overrides,
+        staff.sales_person_user,
+        lambda: SALES,
+    )
+
+    class ForbiddenResponse:
+        ok = False
+        status_code = 403
+
+    monkeypatch.setattr(
+        staff.requests,
+        "get",
+        lambda *_args, **_kwargs: ForbiddenResponse(),
+    )
+
+    response = TestClient(main.app).get(
+        "/staff/sales-person/leads/101/whatsapp-templates"
+    )
+
+    assert response.status_code == 503
+    assert "permissions" in response.json()["detail"]
+    assert "unit-test-token" not in response.text
+    assert engine.connection.manual_attempt is None
+
+
+def test_text_send_requires_explicit_whatsapp_graph_version(monkeypatch):
+    engine = StaffEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "phone-number-id")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "unit-test-token")
+    monkeypatch.delenv("WHATSAPP_GRAPH_API_VERSION")
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).post(
+        "/staff/sales-person/leads/101/messages",
+        json={"message": "A normal text reply"},
+    )
+
+    assert response.status_code == 503
+    assert "Graph API version" in response.json()["detail"]
+    assert engine.connection.manual_attempt is None
 
 
 def test_sales_person_reply_without_provider_id_is_durably_unknown(
@@ -1447,7 +1861,7 @@ def test_followup_config_does_not_affect_manual_messaging(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert response.json()["follow_up_scheduled"] is False
+    assert response.json()["follow_up_scheduled"] is True
     assert engine.connection.inserted_message["message"].endswith(
         "Thanks for reaching out"
     )

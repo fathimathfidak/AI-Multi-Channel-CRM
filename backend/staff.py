@@ -1,6 +1,7 @@
 """Role-scoped staff endpoints for Business Managers and Sales Persons."""
 
 from datetime import datetime, timezone
+import json
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.auth import admin_user, business_manager_user, sales_person_user
+from backend.config import whatsapp_graph_api_version
 from backend.database import (
     business_manager_assignments_table,
     engine,
@@ -28,6 +30,7 @@ from backend.whatsapp_provider import (
     confirmed_provider_message_id,
     definite_provider_rejection,
 )
+from backend.whatsapp_followups import schedule_followup_cycle
 from backend.whatsapp_phone import canonicalize_phone
 
 
@@ -43,10 +46,26 @@ CONSENT_TOKEN_LINK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 WHATSAPP_REQUEST_TIMEOUT_SECONDS = 15
+WHATSAPP_TEMPLATE_MAX_PAGES = 20
+WHATSAPP_TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{\s*[^{}]+\s*\}\}")
 
 
 class WhatsAppReply(BaseModel):
     message: str = Field(min_length=1, max_length=4096)
+
+
+class WhatsAppTemplateReply(BaseModel):
+    template_name: str = Field(
+        min_length=1,
+        max_length=256,
+        pattern=r"^[a-z][a-z0-9_]{0,255}$",
+    )
+    template_language: str = Field(
+        min_length=2,
+        max_length=16,
+        pattern=r"^[a-z]{2,3}(_[A-Z]{2})?$",
+    )
+    components: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
 
 
 class ManualSendAttemptReconciliation(BaseModel):
@@ -89,8 +108,17 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
     return connection.execute(
         text(
             """
-                        SELECT lead.phone,
-                                     lead.canonical_phone,
+            SELECT lead.phone,
+                   lead.canonical_phone,
+                   EXISTS (
+                       SELECT 1
+                       FROM public.whatsapp_consent_global_opt_outs AS opt_out
+                       WHERE opt_out.lead_id = lead.lead_id
+                         AND opt_out.phone_e164 = regexp_replace(
+                             COALESCE(lead.canonical_phone, lead.phone),
+                             '[^0-9]', '', 'g'
+                         )
+                   ) AS globally_opted_out,
                    latest.provider_event_at AS latest_inbound_at,
                    COALESCE(
                        latest.provider_event_at >
@@ -107,12 +135,14 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
                 WHERE message.lead_id = lead.lead_id
                   AND message.direction = 'inbound'
                   AND message.signature_verified IS TRUE
-                  AND message.sender_e164 = CASE
-                      WHEN lead.canonical_phone IS NOT NULL
-                          THEN regexp_replace(lead.canonical_phone, '^\\+', '')
-                      ELSE lead.phone
-                  END
-                ORDER BY message.ingested_at DESC, message.message_id DESC
+                  AND regexp_replace(
+                      message.sender_e164, '[^0-9]', '', 'g'
+                  ) = regexp_replace(
+                      COALESCE(lead.canonical_phone, lead.phone),
+                      '[^0-9]', '', 'g'
+                  )
+                ORDER BY message.provider_event_at DESC NULLS LAST,
+                         message.ingested_at DESC, message.message_id DESC
                 LIMIT 1
             ) AS latest ON TRUE
             WHERE assignment.lead_id = :lead_id
@@ -170,11 +200,326 @@ def _redact_consent_token_link(message: str) -> str:
     return CONSENT_TOKEN_LINK_PATTERN.sub(r"\1[redacted]", message)
 
 
+def _whatsapp_api_settings(*, require_waba: bool = False) -> tuple[str, str, str]:
+    try:
+        api_version = whatsapp_graph_api_version()
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp Graph API version is not configured correctly",
+        ) from error
+
+    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
+    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    business_account_id = os.getenv("WHATSAPP_BUSINESS_ACCOUNT_ID")
+    if not access_token or (require_waba and not business_account_id):
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp template access is not configured",
+        )
+    if require_waba:
+        return api_version, access_token, business_account_id
+    if not phone_number_id:
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp Cloud API is not configured",
+        )
+    return api_version, access_token, phone_number_id
+
+
+def _approved_whatsapp_templates() -> list[dict[str, Any]]:
+    api_version, access_token, business_account_id = _whatsapp_api_settings(
+        require_waba=True
+    )
+    url = (
+        f"https://graph.facebook.com/{api_version}/"
+        f"{business_account_id}/message_templates"
+    )
+    params: dict[str, str | int] = {
+        "fields": "name,language,status,category,components",
+        "status": "APPROVED",
+        "limit": 100,
+    }
+    templates: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_cursors: set[str] = set()
+
+    for page in range(WHATSAPP_TEMPLATE_MAX_PAGES):
+        try:
+            response = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                params=params,
+                timeout=WHATSAPP_REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as error:
+            logger.warning(
+                "WhatsApp template lookup failed (error_type=%s)",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Approved WhatsApp templates are temporarily unavailable",
+            ) from error
+
+        if not response.ok:
+            logger.warning(
+                "WhatsApp template lookup was rejected (status_code=%s)",
+                getattr(response, "status_code", None),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Meta could not authorize access to approved WhatsApp "
+                    "templates; verify WhatsApp business permissions"
+                ),
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise HTTPException(
+                status_code=502,
+                detail="Meta returned an invalid WhatsApp template response",
+            ) from error
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("data"), list
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Meta returned an invalid WhatsApp template response",
+            )
+
+        for item in payload["data"]:
+            if (
+                not isinstance(item, dict)
+                or item.get("status") != "APPROVED"
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("language"), str)
+                or not isinstance(item.get("components"), list)
+            ):
+                continue
+            key = (item["name"], item["language"])
+            templates[key] = {
+                "name": item["name"],
+                "language": item["language"],
+                "status": item["status"],
+                "category": item.get("category"),
+                "components": item["components"],
+            }
+
+        paging = payload.get("paging")
+        cursors = paging.get("cursors") if isinstance(paging, dict) else None
+        cursor = cursors.get("after") if isinstance(cursors, dict) else None
+        if not cursor:
+            break
+        if not isinstance(cursor, str) or cursor in seen_cursors:
+            raise HTTPException(
+                status_code=502,
+                detail="Meta returned invalid WhatsApp template pagination",
+            )
+        seen_cursors.add(cursor)
+        params["after"] = cursor
+    else:
+        raise HTTPException(
+            status_code=502,
+            detail="Meta returned too many WhatsApp template pages",
+        )
+
+    return sorted(
+        templates.values(),
+        key=lambda template: (template["name"], template["language"]),
+    )
+
+
+def _template_parameter_specs(
+    template_components: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+    for component in template_components:
+        if not isinstance(component, dict):
+            continue
+        component_type = str(component.get("type", "")).upper()
+        if component_type in {"HEADER", "BODY"}:
+            if component_type == "HEADER":
+                header_format = str(component.get("format", "")).upper()
+                if header_format in {"IMAGE", "VIDEO", "DOCUMENT"}:
+                    specs.append({
+                        "type": "header",
+                        "parameter_type": header_format.lower(),
+                        "count": 1,
+                    })
+                    continue
+                if header_format not in {"", "TEXT"}:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="This approved template uses unsupported parameters",
+                    )
+            text_value = component.get("text", "")
+            if not isinstance(text_value, str):
+                continue
+            count = len(WHATSAPP_TEMPLATE_PLACEHOLDER_PATTERN.findall(
+                text_value
+            ))
+            if count:
+                specs.append({
+                    "type": component_type.lower(),
+                    "parameter_type": "text",
+                    "count": count,
+                })
+        elif component_type == "BUTTONS":
+            buttons = component.get("buttons", [])
+            if not isinstance(buttons, list):
+                continue
+            for index, button in enumerate(buttons):
+                if not isinstance(button, dict):
+                    continue
+                button_type = str(button.get("type", "")).upper()
+                if button_type == "QUICK_REPLY":
+                    specs.append({
+                        "type": "button",
+                        "sub_type": "quick_reply",
+                        "index": str(index),
+                        "parameter_type": "payload",
+                        "count": 1,
+                    })
+                elif button_type == "URL":
+                    url = button.get("url", "")
+                    if not isinstance(url, str):
+                        continue
+                    count = len(
+                        WHATSAPP_TEMPLATE_PLACEHOLDER_PATTERN.findall(url)
+                    )
+                    if count:
+                        specs.append({
+                            "type": "button",
+                            "sub_type": "url",
+                            "index": str(index),
+                            "parameter_type": "text",
+                            "count": count,
+                        })
+    return specs
+
+
+def _validated_template_components(
+    template: dict[str, Any],
+    submitted_components: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    specs = _template_parameter_specs(template["components"])
+    if len(submitted_components) != len(specs):
+        raise HTTPException(
+            status_code=422,
+            detail="Template parameters do not match the approved template",
+        )
+
+    normalized: list[dict[str, Any]] = []
+    for spec, component in zip(specs, submitted_components):
+        if not isinstance(component, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="Template parameters do not match the approved template",
+            )
+        expected_keys = {"type", "parameters"}
+        if spec["type"] == "button":
+            expected_keys.update({"sub_type", "index"})
+        if set(component) != expected_keys:
+            raise HTTPException(
+                status_code=422,
+                detail="Template parameters do not match the approved template",
+            )
+        if (
+            component.get("type") != spec["type"]
+            or component.get("sub_type") != spec.get("sub_type")
+            or component.get("index") != spec.get("index")
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Template parameters do not match the approved template",
+            )
+        parameters = component.get("parameters")
+        if (
+            not isinstance(parameters, list)
+            or len(parameters) != spec["count"]
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Template parameters do not match the approved template",
+            )
+
+        validated_parameters: list[dict[str, Any]] = []
+        for parameter in parameters:
+            if not isinstance(parameter, dict):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Template parameters do not match the approved template",
+                )
+            parameter_type = spec["parameter_type"]
+            if parameter_type in {"text", "payload"}:
+                expected_key = "text" if parameter_type == "text" else "payload"
+                if (
+                    set(parameter) != {"type", expected_key}
+                    or parameter.get("type") != parameter_type
+                    or not isinstance(parameter.get(expected_key), str)
+                    or not parameter[expected_key]
+                    or len(parameter[expected_key]) > 1024
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Template parameters do not match the approved template",
+                    )
+                validated_parameters.append(parameter)
+                continue
+
+            media_key = parameter_type
+            media = parameter.get(media_key)
+            if (
+                set(parameter) != {"type", media_key}
+                or parameter.get("type") != parameter_type
+                or not isinstance(media, dict)
+                or len(media) != 1
+                or not isinstance(media.get("link") or media.get("id"), str)
+                or not (media.get("link") or media.get("id"))
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Template parameters do not match the approved template",
+                )
+            validated_parameters.append(parameter)
+
+        normalized_component = {
+            "type": spec["type"],
+            "parameters": validated_parameters,
+        }
+        if spec["type"] == "button":
+            normalized_component.update({
+                "sub_type": spec["sub_type"],
+                "index": spec["index"],
+            })
+        normalized.append(normalized_component)
+
+    try:
+        serialized = json.dumps(normalized, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Template parameters are invalid",
+        ) from error
+    if len(serialized) > 32768:
+        raise HTTPException(
+            status_code=422,
+            detail="Template parameters exceed the allowed size",
+        )
+    return normalized
+
+
 def _begin_manual_send_attempt(
     *,
     lead_id: int,
     sales_person_id: int,
     message: str,
+    message_type: str = "text",
+    template_name: str | None = None,
+    template_language: str | None = None,
+    template_components: list[dict[str, Any]] | None = None,
 ) -> tuple[UUID, str]:
     attempt_id = uuid4()
     stored_message = _redact_consent_token_link(message)
@@ -236,12 +581,27 @@ def _begin_manual_send_attempt(
                 status_code=422,
                 detail="Lead canonical phone identity is invalid",
             )
+        normalized_phone = (
+            canonical_phone
+            if canonical_phone is not None
+            else canonicalize_phone(phone)
+        )
+        recipient_phone = (
+            normalized_phone[1:]
+            if normalized_phone is not None
+            else phone
+        )
+        if lead["globally_opted_out"]:
+            raise HTTPException(
+                status_code=409,
+                detail="The customer has opted out of WhatsApp messages",
+            )
         if lead["latest_inbound_at"] is None:
             raise HTTPException(
                 status_code=409,
                 detail="A verified customer message is required before sending",
             )
-        if not lead["service_window_open"]:
+        if message_type == "text" and not lead["service_window_open"]:
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -254,10 +614,14 @@ def _begin_manual_send_attempt(
                 """
                 INSERT INTO public.whatsapp_manual_send_attempts
                     (attempt_id, lead_id, sales_person_id, phone_e164,
-                     recipient_phone, message_text, status)
+                     recipient_phone, message_text, message_type,
+                     template_name, template_language, template_components,
+                     status)
                 VALUES
                     (:attempt_id, :lead_id, :sales_person_id, :phone_e164,
-                     :recipient_phone, :message_text, 'processing')
+                     :recipient_phone, :message_text, :message_type,
+                     :template_name, :template_language,
+                     CAST(:template_components AS JSONB), 'processing')
                 """
             ),
             {
@@ -265,17 +629,18 @@ def _begin_manual_send_attempt(
                 "lead_id": lead_id,
                 "sales_person_id": sales_person_id,
                 "phone_e164": canonical_phone,
-                "recipient_phone": (
-                    canonical_phone[1:]
-                    if canonical_phone is not None
-                    else phone
-                ),
+                "recipient_phone": recipient_phone,
                 "message_text": stored_message,
+                "message_type": message_type,
+                "template_name": template_name,
+                "template_language": template_language,
+                "template_components": (
+                    json.dumps(template_components)
+                    if template_components is not None
+                    else None
+                ),
             },
         )
-    recipient_phone = (
-        canonical_phone[1:] if canonical_phone is not None else phone
-    )
     return attempt_id, recipient_phone
 
 
@@ -446,6 +811,13 @@ def _record_manual_send_outcome(
                 ),
                 {"attempt_id": attempt_id},
             )
+        follow_up_scheduled = schedule_followup_cycle(
+            connection,
+            lead_id=attempt["lead_id"],
+            sales_person_id=attempt["sales_person_id"],
+            trigger_message_id=provider_message_id,
+            accepted_at=accepted_at,
+        )
 
     return True, follow_up_scheduled
 
@@ -695,30 +1067,66 @@ def sales_person_lead_messages(
     }
 
 
-@router.post("/sales-person/leads/{lead_id}/messages")
-def send_sales_person_lead_message(
+@router.get("/sales-person/leads/{lead_id}/message-window")
+def sales_person_lead_message_window(
     lead_id: int,
-    reply: WhatsAppReply,
+    user: dict[str, Any] = Depends(sales_person_user),
+) -> dict[str, bool]:
+    with engine.connect() as connection:
+        lead = _manual_message_identity(
+            connection,
+            lead_id,
+            int(user["user_id"]),
+        )
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not assigned")
+    return {
+        "has_verified_inbound": lead["latest_inbound_at"] is not None,
+        "service_window_open": bool(lead["service_window_open"]),
+        "globally_opted_out": bool(lead["globally_opted_out"]),
+    }
+
+
+@router.get("/sales-person/leads/{lead_id}/whatsapp-templates")
+def sales_person_lead_whatsapp_templates(
+    lead_id: int,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, Any]:
-    message = reply.message.strip()
-    if not message:
-        raise HTTPException(status_code=422, detail="Message cannot be blank")
-
-    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
-    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
-    if not phone_number_id or not access_token:
-        raise HTTPException(
-            status_code=503,
-            detail="WhatsApp Cloud API is not configured",
+    with engine.connect() as connection:
+        lead = _manual_message_identity(
+            connection,
+            lead_id,
+            int(user["user_id"]),
         )
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not assigned")
+    if lead["globally_opted_out"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The customer has opted out of WhatsApp messages",
+        )
+    if lead["latest_inbound_at"] is None:
+        raise HTTPException(
+            status_code=409,
+            detail="A verified customer message is required before sending",
+        )
+    return {
+        "templates": _approved_whatsapp_templates(),
+        "service_window_open": bool(lead["service_window_open"]),
+    }
 
-    attempt_id, phone = _begin_manual_send_attempt(
-        lead_id=lead_id,
-        sales_person_id=int(user["user_id"]),
-        message=message,
-    )
-    api_version = os.getenv("WHATSAPP_GRAPH_API_VERSION", "v23.0")
+
+def _send_manual_whatsapp_payload(
+    *,
+    lead_id: int,
+    attempt_id: UUID,
+    phone: str,
+    history_message: str,
+    payload: dict[str, Any],
+    api_version: str,
+    access_token: str,
+    phone_number_id: str,
+) -> dict[str, Any]:
     try:
         response = requests.post(
             f"https://graph.facebook.com/{api_version}/"
@@ -728,8 +1136,7 @@ def send_sales_person_lead_message(
                 "messaging_product": "whatsapp",
                 "recipient_type": "individual",
                 "to": phone,
-                "type": "text",
-                "text": {"preview_url": False, "body": message},
+                **payload,
             },
             timeout=WHATSAPP_REQUEST_TIMEOUT_SECONDS,
         )
@@ -780,14 +1187,8 @@ def send_sales_person_lead_message(
                 f"attempt {attempt_id} before sending again"
             )
         else:
-            detail = (
-                "WhatsApp rejected this message; attempt "
-                f"{attempt_id}"
-            )
-        raise HTTPException(
-            status_code=502,
-            detail=detail,
-        )
+            detail = f"WhatsApp rejected this message; attempt {attempt_id}"
+        raise HTTPException(status_code=502, detail=detail)
 
     accepted_at = datetime.now(timezone.utc)
     provider_message_id = confirmed_provider_message_id(response)
@@ -812,7 +1213,7 @@ def send_sales_person_lead_message(
             ),
         )
 
-    stored_message = _redact_consent_token_link(message)
+    stored_message = _redact_consent_token_link(history_message)
     try:
         _accepted, follow_up_scheduled = _record_manual_send_outcome(
             attempt_id,
@@ -850,14 +1251,122 @@ def send_sales_person_lead_message(
             ),
         ) from error
 
-    message_datetime = accepted_at.replace(tzinfo=None)
     return {
         "message": stored_message,
-        "message_datetime": message_datetime,
+        "message_datetime": accepted_at.replace(tzinfo=None),
         "is_outgoing": True,
         "follow_up_scheduled": follow_up_scheduled,
         "attempt_id": str(attempt_id),
     }
+
+
+@router.post("/sales-person/leads/{lead_id}/messages")
+def send_sales_person_lead_message(
+    lead_id: int,
+    reply: WhatsAppReply,
+    user: dict[str, Any] = Depends(sales_person_user),
+) -> dict[str, Any]:
+    message = reply.message.strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Message cannot be blank")
+
+    api_version, access_token, phone_number_id = _whatsapp_api_settings()
+
+    attempt_id, phone = _begin_manual_send_attempt(
+        lead_id=lead_id,
+        sales_person_id=int(user["user_id"]),
+        message=message,
+    )
+    return _send_manual_whatsapp_payload(
+        lead_id=lead_id,
+        attempt_id=attempt_id,
+        phone=phone,
+        history_message=message,
+        payload={
+            "type": "text",
+            "text": {"preview_url": False, "body": message},
+        },
+        api_version=api_version,
+        access_token=access_token,
+        phone_number_id=phone_number_id,
+    )
+
+
+@router.post("/sales-person/leads/{lead_id}/messages/template")
+def send_sales_person_lead_template(
+    lead_id: int,
+    reply: WhatsAppTemplateReply,
+    user: dict[str, Any] = Depends(sales_person_user),
+) -> dict[str, Any]:
+    api_version, access_token, phone_number_id = _whatsapp_api_settings()
+    with engine.connect() as connection:
+        lead = _manual_message_identity(
+            connection,
+            lead_id,
+            int(user["user_id"]),
+        )
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not assigned")
+    if lead["globally_opted_out"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The customer has opted out of WhatsApp messages",
+        )
+    if lead["latest_inbound_at"] is None:
+        raise HTTPException(
+            status_code=409,
+            detail="A verified customer message is required before sending",
+        )
+
+    templates = _approved_whatsapp_templates()
+    template = next(
+        (
+            item
+            for item in templates
+            if item["name"] == reply.template_name
+            and item["language"] == reply.template_language
+        ),
+        None,
+    )
+    if template is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The selected WhatsApp template is not currently approved",
+        )
+    components = _validated_template_components(
+        template,
+        reply.components,
+    )
+    message_label = (
+        f"WhatsApp template: {reply.template_name} "
+        f"({reply.template_language})"
+    )
+    attempt_id, phone = _begin_manual_send_attempt(
+        lead_id=lead_id,
+        sales_person_id=int(user["user_id"]),
+        message=message_label,
+        message_type="template",
+        template_name=reply.template_name,
+        template_language=reply.template_language,
+        template_components=components,
+    )
+    return _send_manual_whatsapp_payload(
+        lead_id=lead_id,
+        attempt_id=attempt_id,
+        phone=phone,
+        history_message=message_label,
+        payload={
+            "type": "template",
+            "template": {
+                "name": reply.template_name,
+                "language": {"code": reply.template_language},
+                "components": components,
+            },
+        },
+        api_version=api_version,
+        access_token=access_token,
+        phone_number_id=phone_number_id,
+    )
 
 
 @manual_send_admin_router.post(
@@ -928,3 +1437,38 @@ def reconcile_manual_whatsapp_send_attempt(
         "status": "accepted",
         "follow_up_scheduled": follow_up_scheduled,
     }
+
+
+@manual_send_admin_router.post(
+    "/leads/{lead_id}/follow-up-suppression/reset"
+)
+def reset_whatsapp_followup_suppression(
+    lead_id: int,
+    user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    with engine.begin() as connection:
+        reset = connection.execute(
+            text(
+                """
+                SELECT public.admin_reset_whatsapp_followup_suppression(
+                    :lead_id, :admin_user_id
+                )
+                """
+            ),
+            {
+                "lead_id": lead_id,
+                "admin_user_id": int(user["user_id"]),
+            },
+        ).scalar_one()
+    if not reset:
+        raise HTTPException(
+            status_code=404,
+            detail="No active WhatsApp follow-up suppression exists",
+        )
+    logger.info(
+        "WhatsApp follow-up suppression event=admin_reset "
+        "lead_id=%s admin_user_id=%s",
+        lead_id,
+        user["user_id"],
+    )
+    return {"lead_id": lead_id, "suppression": "cleared"}

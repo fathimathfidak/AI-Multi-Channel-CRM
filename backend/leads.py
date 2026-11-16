@@ -17,8 +17,14 @@ from backend.database import (
     market_sources_table,
     priority_table,
 )
+from backend.lead_assignment import (
+    LeadAssignmentError,
+    assign_lead_and_notify,
+)
 from backend.lead_phone_identity import (
     classify_lead_phone_rows,
+    find_lead_by_canonical_phone,
+    lock_canonical_phone,
 )
 from backend.whatsapp_phone import (
     canonicalize_legacy_phone,
@@ -27,6 +33,7 @@ from backend.whatsapp_phone import (
 
 
 router = APIRouter(prefix="/admin", tags=["leads"])
+MANUAL_LEAD_SOURCE_NAME = "Manual Lead imports"
 
 
 class LeadResponse(BaseModel):
@@ -56,6 +63,17 @@ class LeadUpdate(BaseModel):
     message: str | None = None
     campaign_id: str | None = None
     location: str | None = None
+    priority_id: int | None = None
+
+
+class ManualLeadCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    company: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=320)
+    phone: str | None = Field(default=None, max_length=100)
+    message: str | None = Field(default=None, max_length=10000)
+    campaign_id: str | None = Field(default=None, max_length=255)
+    location: str | None = Field(default=None, max_length=255)
     priority_id: int | None = None
 
 
@@ -96,6 +114,173 @@ def _validate_lead_name(name: str | None) -> str | None:
             detail="Please enter a valid lead name using letters only.",
         )
     return trimmed_name
+
+
+def _clean_manual_lead_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trimmed_value = value.strip()
+    return trimmed_value or None
+
+
+@router.post("/leads", status_code=201)
+def create_admin_lead(
+    lead: ManualLeadCreate,
+    _user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    """Create and assign a manually entered lead for an administrator."""
+    name = _validate_lead_name(lead.name)
+    if name is None:
+        raise HTTPException(status_code=422, detail="Lead name is required.")
+
+    email = _clean_manual_lead_value(lead.email)
+    if email is not None and not re.fullmatch(
+        r"[^@\s]+@[^@\s]+\.[^@\s]+",
+        email,
+        re.ASCII,
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Please enter a valid email address.",
+        )
+
+    supplied_phone = _clean_manual_lead_value(lead.phone)
+    canonical_phone = None
+    if supplied_phone is not None:
+        canonical_phone = canonicalize_phone(supplied_phone)
+        if canonical_phone is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Please enter a valid international phone number.",
+            )
+
+    values = {
+        "name": name,
+        "company": _clean_manual_lead_value(lead.company),
+        "email": email,
+        "phone": canonical_phone,
+        "canonical_phone": canonical_phone,
+        "message": _clean_manual_lead_value(lead.message),
+        "campaign_id": _clean_manual_lead_value(lead.campaign_id),
+        "location": _clean_manual_lead_value(lead.location),
+        "priority_id": lead.priority_id,
+    }
+
+    connection = engine.raw_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT market_source_id
+                FROM public.market_sources
+                WHERE name = %s
+                """,
+                (MANUAL_LEAD_SOURCE_NAME,),
+            )
+            source_rows = cursor.fetchall()
+            if len(source_rows) != 1:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Manual lead source is missing or ambiguous.",
+                )
+            market_source_id = source_rows[0][0]
+
+            if values["priority_id"] is not None:
+                cursor.execute(
+                    """
+                    SELECT priority_id
+                    FROM public.priority
+                    WHERE priority_id = %s
+                    """,
+                    (values["priority_id"],),
+                )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Invalid priority",
+                    )
+
+            if canonical_phone is not None:
+                lock_canonical_phone(cursor, canonical_phone)
+                match = find_lead_by_canonical_phone(
+                    cursor,
+                    canonical_phone,
+                )
+                if match.status != "not_found":
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Phone number already belongs to another lead "
+                            "or matches unresolved legacy data."
+                        ),
+                    )
+                cursor.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM public.whatsapp_processed_messages
+                        WHERE direction = 'inbound'
+                          AND signature_verified IS TRUE
+                          AND lead_id IS NULL
+                          AND opt_out_detected IS TRUE
+                          AND sender_e164 = %s
+                    )
+                    """,
+                    (canonical_phone[1:],),
+                )
+                if cursor.fetchone()[0]:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "An unlinked WhatsApp STOP event requires "
+                            "review before assigning this phone identity."
+                        ),
+                    )
+
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            cursor.execute(
+                """
+                INSERT INTO public.leads
+                    (company, name, email, phone, canonical_phone, source,
+                     message, campaign_id, location, priority_id,
+                     market_source_id, created_at, updated_at)
+                VALUES
+                    (%(company)s, %(name)s, %(email)s, %(phone)s,
+                     %(canonical_phone)s, %(source)s, %(message)s,
+                     %(campaign_id)s, %(location)s, %(priority_id)s,
+                     %(market_source_id)s, %(created_at)s, %(updated_at)s)
+                RETURNING lead_id
+                """,
+                {
+                    **values,
+                    "source": MANUAL_LEAD_SOURCE_NAME,
+                    "market_source_id": market_source_id,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+            inserted = cursor.fetchone()
+            if inserted is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to create the lead.",
+                )
+            lead_id = int(inserted[0])
+            assign_lead_and_notify(cursor, lead_id)
+        connection.commit()
+    except LeadAssignmentError as error:
+        connection.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to assign the new lead.",
+        ) from error
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+    return {"created": True, "lead_id": lead_id}
 
 
 @router.post("/leads/{lead_id}/canonical-phone-review")
@@ -658,10 +843,85 @@ def delete_admin_lead(
     _user: dict[str, Any] = Depends(admin_user),
 ) -> dict[str, Any]:
     """Delete one CRM lead for an authenticated administrator."""
-    with engine.begin() as connection:
-        result = connection.execute(
-            delete(leads_table).where(leads_table.c.lead_id == lead_id)
-        )
-        if result.rowcount != 1:
-            raise HTTPException(status_code=404, detail="Lead not found")
+    try:
+        with engine.begin() as connection:
+            lead = connection.execute(
+                select(leads_table.c.lead_id)
+                .where(leads_table.c.lead_id == lead_id)
+                .with_for_update()
+            ).first()
+            if lead is None:
+                raise HTTPException(status_code=404, detail="Lead not found")
+
+            references = connection.execute(
+                text(
+                    """
+                    SELECT DISTINCT
+                        child_namespace.nspname AS schema_name,
+                        child_table.relname AS table_name,
+                        child_column.attname AS column_name
+                    FROM pg_constraint AS foreign_key
+                    JOIN pg_class AS parent_table
+                      ON parent_table.oid = foreign_key.confrelid
+                    JOIN pg_namespace AS parent_namespace
+                      ON parent_namespace.oid = parent_table.relnamespace
+                    JOIN pg_class AS child_table
+                      ON child_table.oid = foreign_key.conrelid
+                    JOIN pg_namespace AS child_namespace
+                      ON child_namespace.oid = child_table.relnamespace
+                    JOIN LATERAL unnest(foreign_key.conkey)
+                         WITH ORDINALITY AS child_key(attnum, ordinal)
+                      ON TRUE
+                    JOIN LATERAL unnest(foreign_key.confkey)
+                         WITH ORDINALITY AS parent_key(attnum, ordinal)
+                      ON parent_key.ordinal = child_key.ordinal
+                    JOIN pg_attribute AS parent_column
+                      ON parent_column.attrelid = parent_table.oid
+                     AND parent_column.attnum = parent_key.attnum
+                    JOIN pg_attribute AS child_column
+                      ON child_column.attrelid = child_table.oid
+                     AND child_column.attnum = child_key.attnum
+                    WHERE foreign_key.contype = 'f'
+                      AND parent_namespace.nspname = 'public'
+                      AND parent_table.relname = 'leads'
+                      AND parent_column.attname = 'lead_id'
+                    """
+                )
+            ).mappings().all()
+            quote = connection.dialect.identifier_preparer.quote
+            for reference in references:
+                child_table = (
+                    f"{quote(reference['schema_name'])}."
+                    f"{quote(reference['table_name'])}"
+                )
+                child_column = quote(reference["column_name"])
+                has_related_rows = connection.execute(
+                    text(
+                        f"SELECT EXISTS (SELECT 1 FROM {child_table} "
+                        f"WHERE {child_column} = :lead_id)"
+                    ),
+                    {"lead_id": lead_id},
+                ).scalar_one()
+                if has_related_rows:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Lead cannot be deleted because related records "
+                            "exist. Remove or archive those records first."
+                        ),
+                    )
+
+            result = connection.execute(
+                delete(leads_table).where(leads_table.c.lead_id == lead_id)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(status_code=404, detail="Lead not found")
+    except IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Lead cannot be deleted because related records exist. "
+                "Remove or archive those records first."
+            ),
+        ) from error
     return {"deleted": True, "lead_id": lead_id}

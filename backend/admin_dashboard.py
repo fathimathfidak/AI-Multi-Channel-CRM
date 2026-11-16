@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from backend.auth import admin_user
 from backend.database import engine
+from backend.sales import get_sales_pipeline
 
 router = APIRouter(prefix="/admin", tags=["admin-dashboard"])
 
@@ -114,6 +115,19 @@ def get_dashboard_data(
                 SELECT COUNT(*)
                 FROM public.products
             ) AS total_products
+        """
+    )
+
+    hot_lead_query = text(
+        """
+        /* hot_lead */
+        SELECT l.name, COUNT(s.sale_id) AS completed_sales_count
+        FROM public.sales AS s
+        JOIN public.leads AS l ON l.lead_id = s.lead_id
+        WHERE s.sale_status = 3
+        GROUP BY l.lead_id, l.name
+        ORDER BY completed_sales_count DESC, l.lead_id ASC
+        LIMIT 1
         """
     )
 
@@ -265,6 +279,12 @@ def get_dashboard_data(
             summary_query,
             {"start_date": start, "end_date": end},
         ).mappings().first()
+        sales_pipeline = get_sales_pipeline(
+            connection,
+            start_date=start,
+            end_date=end,
+        )
+        hot_lead = connection.execute(hot_lead_query).mappings().first()
         monthly_sales = connection.execute(
             monthly_sales_query,
             {"selected_year": year or _default_year_month()[0]},
@@ -305,6 +325,15 @@ def get_dashboard_data(
         "total_business_managers": int(summary_values.get("total_business_managers") or 0),
         "total_products": int(summary_values.get("total_products") or 0),
     }
+
+    normalized_hot_lead = (
+        {
+            "name": hot_lead["name"],
+            "completed_sales_count": int(hot_lead["completed_sales_count"]),
+        }
+        if hot_lead is not None
+        else {"name": None, "completed_sales_count": 0}
+    )
 
     sales_trend = [
         {
@@ -382,6 +411,8 @@ def get_dashboard_data(
             "end_date": end.isoformat(),
         },
         "summary": summary_data,
+        "sales_pipeline": sales_pipeline,
+        "hot_lead": normalized_hot_lead,
         "sales_trend": sales_trend,
         "leads_by_source": normalized_leads_by_source,
         "lead_conversion": lead_conversion,

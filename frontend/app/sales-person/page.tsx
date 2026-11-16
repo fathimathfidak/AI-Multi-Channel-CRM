@@ -79,10 +79,12 @@ function formatTime(value: string) {
   }).format(new Date(value));
 }
 
-function greetingForHour(hour: number) {
-  if (hour < 12) return "Good morning";
-  if (hour < 17) return "Good afternoon";
-  return "Good evening";
+function getLocalGreeting() {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 12) return "Good Morning";
+  if (hour >= 12 && hour < 17) return "Good Afternoon";
+  if (hour >= 17 && hour < 21) return "Good Evening";
+  return "Good Night";
 }
 
 function DashboardIcon({ name }: { name: string }) {
@@ -109,18 +111,31 @@ export default function SalesPersonDashboard() {
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [savingTaskId, setSavingTaskId] = useState<number | null>(null);
   const [taskError, setTaskError] = useState("");
-  const [greeting, setGreeting] = useState("Good morning");
+  const [greeting, setGreeting] = useState("Good Morning");
   const [todayLabel, setTodayLabel] = useState("");
 
   useEffect(() => {
+    const updateGreeting = () => setGreeting(getLocalGreeting());
+    const updateGreetingWhenVisible = () => {
+      if (document.visibilityState === "visible") updateGreeting();
+    };
+
     const now = new Date();
-    setGreeting(greetingForHour(now.getHours()));
+    updateGreeting();
     setTodayLabel(new Intl.DateTimeFormat("en-IN", {
       weekday: "long",
       day: "numeric",
       month: "long",
       year: "numeric",
     }).format(now));
+
+    const intervalId = window.setInterval(updateGreeting, 60_000);
+    document.addEventListener("visibilitychange", updateGreetingWhenVisible);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", updateGreetingWhenVisible);
+    };
   }, []);
 
   useEffect(() => {

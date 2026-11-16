@@ -18,6 +18,8 @@ import requests
 from backend.config import (
     meta_app_secret,
     whatsapp_initial_auto_reply_enabled,
+    whatsapp_app_secret,
+    whatsapp_graph_api_version,
     whatsapp_webhook_verify_token,
 )
 from backend.lead_assignment import assign_lead_and_notify
@@ -25,6 +27,7 @@ from backend.lead_phone_identity import (
     lock_canonical_phone,
 )
 from backend.whatsapp_provider import confirmed_provider_message_id
+from backend.whatsapp_followups import cancel_followups_for_customer_reply
 from backend.whatsapp_phone import (
     mask_phone,
 )
@@ -40,6 +43,19 @@ OUTGOING_MESSAGE_MARKER = "[[crm-sales-person-outgoing-v1]]"
 WHATSAPP_REQUEST_TIMEOUT_SECONDS = 15
 META_TIMESTAMP_MAX_FUTURE_SKEW = timedelta(minutes=5)
 META_SIGNATURE_PATTERN = re.compile(r"sha256=[0-9a-f]{64}")
+NOT_INTERESTED_MESSAGE_PATTERN = re.compile(
+    r"^(?:no[, ]+)?(?:(?:i am|i'm)\s+)?not interested"
+    r"(?:\s+in\s+(?:this|your offer))?"
+    r"(?:[, ]+(?:thanks?|thank you))?[.! ]*$",
+    re.IGNORECASE,
+)
+WHATSAPP_REENGAGEMENT_MESSAGE_PATTERN = re.compile(
+    r"^(?:i am interested|i'm interested|tell me more|"
+    r"please contact me|please follow up|"
+    r"i'd like to know more|i would like to know more|"
+    r"let's proceed|lets proceed)[.! ]*$",
+    re.IGNORECASE,
+)
 
 
 def _is_valid_meta_signature(
@@ -69,6 +85,12 @@ def _meta_signature_failure_reason(
     return None
 
 
+def _webhook_app_secret(request: Request) -> str:
+    if request.url.path == "/webhook":
+        return meta_app_secret()
+    return whatsapp_app_secret()
+
+
 def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract message metadata from WhatsApp webhook payloads."""
     events: list[dict[str, Any]] = []
@@ -79,6 +101,37 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     entries = payload.get("entry", [])
     if not isinstance(entries, list):
         return events
+
+
+def _is_not_interested_message(
+        message_type: Any,
+        message_text: Any,
+) -> bool:
+        if message_type != "text" or not isinstance(message_text, str):
+            return False
+        normalized = " ".join(
+            message_text.replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")
+            .casefold()
+            .split()
+        )
+        return NOT_INTERESTED_MESSAGE_PATTERN.fullmatch(normalized) is not None
+
+
+def _is_explicit_whatsapp_reengagement(
+        message_type: Any,
+        message_text: Any,
+) -> bool:
+        if message_type != "text" or not isinstance(message_text, str):
+            return False
+        normalized = " ".join(
+            message_text.replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")
+            .casefold()
+            .split()
+        )
+        return (
+            WHATSAPP_REENGAGEMENT_MESSAGE_PATTERN.fullmatch(normalized)
+            is not None
+        )
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -236,6 +289,7 @@ def _find_lead(
         SELECT lead_id
         FROM public.leads
         WHERE phone = %(phone)s
+           OR regexp_replace(phone, '[^0-9]', '', 'g') = %(phone)s
            OR regexp_replace(canonical_phone, '^\\+', '') = %(phone)s
         ORDER BY lead_id
         """,
@@ -653,6 +707,16 @@ def _process_event(
         message_id is not None
         and _is_customer_opt_out(cursor, message_type, message_text)
     )
+    is_not_interested = (
+        message_id is not None
+        and _is_not_interested_message(message_type, message_text)
+    )
+    is_explicit_reengagement = (
+        message_id is not None
+        and not is_customer_opt_out
+        and not is_not_interested
+        and _is_explicit_whatsapp_reengagement(message_type, message_text)
+    )
     if dedupe_id is not None:
         if message_id is not None:
             claimed = _claim_incoming_message(
@@ -749,6 +813,53 @@ def _process_event(
             {"lead_id": lead_id, "message_id": dedupe_id},
         )
         cursor.fetchone()
+
+    cancel_followups_for_customer_reply(
+        cursor,
+        lead_id=lead_id,
+        inbound_at=provider_message_at or received_at,
+        reason=(
+            "customer_not_interested"
+            if is_not_interested
+            else
+            "customer_replied"
+            if provider_message_at is not None
+            else "unknown_inbound_event_time"
+        ),
+    )
+
+    if is_not_interested:
+        cursor.execute(
+            """
+            SELECT public.record_whatsapp_followup_not_interested(
+                %(message_id)s
+            )
+            """,
+            {"message_id": message_id},
+        )
+        result = cursor.fetchone()
+        logger.info(
+            "WhatsApp follow-up suppression event=not_interested "
+            "lead_id=%s recorded=%s",
+            lead_id,
+            bool(result and result[0]),
+        )
+    elif is_explicit_reengagement:
+        cursor.execute(
+            """
+            SELECT public.clear_whatsapp_followup_suppression(
+                %(lead_id)s, %(message_id)s
+            )
+            """,
+            {"lead_id": lead_id, "message_id": message_id},
+        )
+        result = cursor.fetchone()
+        logger.info(
+            "WhatsApp follow-up suppression event=customer_reengaged "
+            "lead_id=%s cleared=%s",
+            lead_id,
+            bool(result and result[0]),
+        )
 
     if is_customer_opt_out:
         cursor.execute(
@@ -959,7 +1070,16 @@ async def _send_common_reply(claim: dict[str, Any]) -> None:
         )
         return
 
-    api_version = os.getenv("WHATSAPP_GRAPH_API_VERSION", "v23.0")
+    try:
+        api_version = whatsapp_graph_api_version()
+    except RuntimeError:
+        _set_common_reply_status(claim["lead_id"], "failed")
+        logger.error(
+            "WhatsApp common automatic reply was not sent because the "
+            "Graph API version is missing or invalid (lead_id=%s)",
+            claim["lead_id"],
+        )
+        return
     try:
         response = await asyncio.to_thread(
             requests.post,
@@ -1069,7 +1189,7 @@ def verify_whatsapp_webhook(request: Request) -> PlainTextResponse:
 async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
     """Process WhatsApp messages atomically without changing assignments."""
     try:
-        app_secret = meta_app_secret()
+        app_secret = _webhook_app_secret(request)
     except RuntimeError as error:
         raise HTTPException(
             status_code=503,

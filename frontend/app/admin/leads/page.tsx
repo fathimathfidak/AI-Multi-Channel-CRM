@@ -56,6 +56,19 @@ type EditValues = {
   priority_id: string;
 };
 
+type CreateValues = {
+  name: string;
+  company: string;
+  email: string;
+  phone: string;
+  message: string;
+  campaign_id: string;
+  location: string;
+  priority_id: string;
+};
+
+const manualLeadSourceName = "Manual Lead imports";
+
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("en", {
     dateStyle: "medium",
@@ -70,14 +83,17 @@ export default function AdminLeads() {
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [editingLead, setEditingLead] = useState<EditValues | null>(null);
+  const [createValues, setCreateValues] = useState<CreateValues | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [marketSources, setMarketSources] = useState<LookupOption[]>([]);
   const [priorities, setPriorities] = useState<LookupOption[]>([]);
   const [saveError, setSaveError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
   const [successMessage, setSuccessMessage] = useState("");
 
   useEffect(() => {
-    if (successMessage !== "Lead updated successfully.") return;
+    if (!["Lead updated successfully.", "Lead created successfully."].includes(successMessage)) return;
     const timeout = window.setTimeout(() => setSuccessMessage(""), 3000);
     return () => window.clearTimeout(timeout);
   }, [successMessage]);
@@ -118,7 +134,7 @@ export default function AdminLeads() {
     return () => {
       cancelled = true;
     };
-  }, [page, router]);
+  }, [page, refreshKey, router]);
 
   function openEditor(lead: Lead) {
     setSaveError("");
@@ -195,6 +211,60 @@ export default function AdminLeads() {
     }
   }
 
+  function openCreateForm() {
+    setSaveError("");
+    setSuccessMessage("");
+    setCreateValues({
+      name: "",
+      company: "",
+      email: "",
+      phone: "",
+      message: "",
+      campaign_id: "",
+      location: "",
+      priority_id: "",
+    });
+  }
+
+  async function createLead(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!createValues) return;
+    setSaveError("");
+    const leadName = createValues.name.trim();
+    if (!leadNamePattern.test(leadName)) {
+      setSaveError("Please enter a valid lead name using letters only.");
+      return;
+    }
+
+    setIsCreating(true);
+    const token = sessionStorage.getItem("access_token");
+    try {
+      const response = await fetch(`${apiUrl}/admin/leads`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: leadName,
+          company: createValues.company.trim() || null,
+          email: createValues.email.trim() || null,
+          phone: createValues.phone.trim() || null,
+          message: createValues.message.trim() || null,
+          campaign_id: createValues.campaign_id.trim() || null,
+          location: createValues.location.trim() || null,
+          priority_id: createValues.priority_id ? Number(createValues.priority_id) : null,
+        }),
+      });
+      if (!response.ok) throw new Error("Unable to create lead");
+      setCreateValues(null);
+      setSuccessMessage("Lead created successfully.");
+      setPage(1);
+      setRefreshKey((current) => current + 1);
+    } catch {
+      setSaveError("The lead could not be created. Please try again.");
+    } finally {
+      setIsCreating(false);
+    }
+  }
+
   async function deleteLead(lead: Lead) {
     if (!window.confirm(`Delete ${lead.name || "this lead"}?`)) return;
     const token = sessionStorage.getItem("access_token");
@@ -203,7 +273,15 @@ export default function AdminLeads() {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!response.ok) throw new Error("Unable to delete lead");
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(
+          typeof body?.detail === "string"
+            ? body.detail
+            : "The lead could not be deleted. Please try again.",
+        );
+      }
+      setError("");
       setSuccessMessage("Lead deleted successfully.");
       if (result?.leads.length === 1 && page > 1) {
         setPage((current) => current - 1);
@@ -215,8 +293,13 @@ export default function AdminLeads() {
           total_pages: Math.ceil((current.total_count - 1) / current.page_size),
         } : current);
       }
-    } catch {
-      setError("The lead could not be deleted. Please try again.");
+    } catch (deleteError) {
+      setSuccessMessage("");
+      setError(
+        deleteError instanceof Error && deleteError.message
+          ? deleteError.message
+          : "The lead could not be deleted. Please try again.",
+      );
     }
   }
 
@@ -232,7 +315,10 @@ export default function AdminLeads() {
             <p className="eyebrow">Admin workspace</p>
             <h1>Leads</h1>
           </div>
-          {result && <p className="lead-count">{result.total_count} {result.total_count === 1 ? "lead" : "leads"}</p>}
+          <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
+            {result && <p className="lead-count">{result.total_count} {result.total_count === 1 ? "lead" : "leads"}</p>}
+            <button className="submit-button" type="button" onClick={openCreateForm}>+ Add Lead</button>
+          </div>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
         {successMessage && <p className="success-message" role="status">{successMessage}</p>}
@@ -297,6 +383,27 @@ export default function AdminLeads() {
             </div>
             {saveError && <p className="form-error" role="alert">{saveError}</p>}
             <div className="modal-actions"><button className="modal-cancel" type="button" disabled={isSaving} onClick={() => setEditingLead(null)}>Cancel</button><button className="submit-button" type="submit" disabled={isSaving}>{isSaving ? "Saving..." : "Save changes"}</button></div>
+          </form>
+        </div>
+      )}
+      {createValues && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !isCreating) setCreateValues(null); }}>
+          <form className="edit-modal" onSubmit={createLead}>
+            <div className="modal-heading">
+              <div><p className="eyebrow">Lead details</p><h2>Add lead</h2></div>
+            </div>
+            <div className="edit-grid">
+              <label>Name<input required maxLength={200} value={createValues.name} onChange={(event) => setCreateValues((current) => current ? { ...current, name: event.target.value } : current)} /></label>
+              <label>Company<input maxLength={255} value={createValues.company} onChange={(event) => setCreateValues((current) => current ? { ...current, company: event.target.value } : current)} /></label>
+              <label>Email<input type="email" maxLength={320} value={createValues.email} onChange={(event) => setCreateValues((current) => current ? { ...current, email: event.target.value } : current)} /></label>
+              <label>Phone<input type="tel" maxLength={100} value={createValues.phone} onChange={(event) => setCreateValues((current) => current ? { ...current, phone: event.target.value } : current)} /></label>
+              <label>Source<input readOnly value={manualLeadSourceName} /></label>
+              <label>Priority<select value={createValues.priority_id} onChange={(event) => setCreateValues((current) => current ? { ...current, priority_id: event.target.value } : current)}><option value="">No priority</option>{priorities.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label>
+              <label>Location<input maxLength={255} value={createValues.location} onChange={(event) => setCreateValues((current) => current ? { ...current, location: event.target.value } : current)} /></label>
+              <label className="edit-message">Message<textarea maxLength={10000} value={createValues.message} onChange={(event) => setCreateValues((current) => current ? { ...current, message: event.target.value } : current)} /></label>
+            </div>
+            {saveError && <p className="form-error" role="alert">{saveError}</p>}
+            <div className="modal-actions"><button className="modal-cancel" type="button" disabled={isCreating} onClick={() => setCreateValues(null)}>Cancel</button><button className="submit-button" type="submit" disabled={isCreating}>{isCreating ? "Saving..." : "Save lead"}</button></div>
           </form>
         </div>
       )}

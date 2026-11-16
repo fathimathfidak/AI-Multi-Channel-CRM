@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
+import backend.auth as auth
 import backend.main as main
 import backend.leads as leads
 
@@ -102,6 +104,80 @@ class MutationEngine:
         return self.connection
 
 
+class FakeIdentifierPreparer:
+    def quote(self, identifier):
+        return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
+
+
+class DeleteConnection:
+    def __init__(self, *, lead_exists=True, related_records=()):
+        self.lead_exists = lead_exists
+        self.related_records = set(related_records)
+        self.statements = []
+        self.dialect = type(
+            "FakeDialect",
+            (),
+            {"identifier_preparer": FakeIdentifierPreparer()},
+        )()
+        self.commits = 0
+        self.rollbacks = 0
+
+    def execute(self, statement, parameters=None):
+        sql = str(statement)
+        self.statements.append((sql, parameters))
+        if "FOR UPDATE" in sql:
+            return FakeResult(
+                rows=[(1,)] if self.lead_exists else [],
+            )
+        if "FROM pg_constraint" in sql:
+            return FakeResult(
+                rows=[
+                    {
+                        "schema_name": schema,
+                        "table_name": table,
+                        "column_name": column,
+                    }
+                    for schema, table, column in self.related_records
+                ],
+            )
+        if "SELECT EXISTS" in sql:
+            has_related_rows = any(
+                f'"{table}"' in sql and f'"{column}"' in sql
+                for _schema, table, column in self.related_records
+            )
+            return FakeResult(count=has_related_rows)
+        if statement.is_delete:
+            self.lead_exists = False
+            return type("DeleteResult", (), {"rowcount": 1})()
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+
+class DeleteEngine:
+    def __init__(self, *, lead_exists=True, related_records=()):
+        self.connection = DeleteConnection(
+            lead_exists=lead_exists,
+            related_records=related_records,
+        )
+
+    def begin(self):
+        return DeleteTransaction(self.connection)
+
+
+class DeleteTransaction:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        return self.connection
+
+    def __exit__(self, exception_type, *_args):
+        if exception_type is None:
+            self.connection.commits += 1
+        else:
+            self.connection.rollbacks += 1
+        return False
+
+
 class IdentityResult:
     def __init__(self, *, rows=None, scalar=None):
         self.rows = rows or []
@@ -185,6 +261,72 @@ class IdentityReviewEngine:
         return self.connection
 
     def connect(self):
+        return self.connection
+
+
+class ManualLeadCursor:
+    def __init__(self, source_rows):
+        self.source_rows = source_rows
+        self.statements = []
+        self.insert_parameters = None
+        self.next_one = None
+        self.next_all = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, statement, parameters=None):
+        sql = str(statement)
+        self.statements.append((sql, parameters))
+        if "FROM public.market_sources" in sql:
+            self.next_all = self.source_rows
+        elif "INSERT INTO public.leads" in sql:
+            self.insert_parameters = parameters
+            self.next_one = (321,)
+        elif "FROM public.priority" in sql:
+            self.next_one = (1,)
+        else:
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    def fetchall(self):
+        rows = self.next_all
+        self.next_all = None
+        return rows
+
+    def fetchone(self):
+        row = self.next_one
+        self.next_one = None
+        return row
+
+
+class ManualLeadConnection:
+    def __init__(self, source_rows):
+        self.cursor_instance = ManualLeadCursor(source_rows)
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self):
+        return self.cursor_instance
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+
+
+class ManualLeadEngine:
+    def __init__(self, source_rows):
+        self.connection = ManualLeadConnection(source_rows)
+
+    def raw_connection(self):
         return self.connection
 
 
@@ -331,6 +473,10 @@ def test_admin_leads_loads_when_canonical_phone_column_is_not_migrated(
 
 def test_lead_mutations_require_admin():
     client = TestClient(main.app)
+    assert client.post(
+        "/admin/leads",
+        json={"name": "Manual Lead"},
+    ).status_code == 401
     assert client.patch(
         "/admin/leads/1", json={"name": "Updated"}).status_code == 401
     assert client.delete("/admin/leads/1").status_code == 401
@@ -353,6 +499,113 @@ def test_lead_mutations_require_admin():
     ).status_code == 401
 
 
+def test_admin_creates_and_assigns_manual_lead_in_one_transaction(
+    monkeypatch,
+):
+    engine = ManualLeadEngine([(7,)])
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+    assignments = []
+    monkeypatch.setattr(
+        leads,
+        "assign_lead_and_notify",
+        lambda cursor, lead_id: assignments.append((cursor, lead_id)),
+    )
+
+    response = TestClient(main.app).post(
+        "/admin/leads",
+        json={
+            "name": "  Manual Contact  ",
+            "company": " Example Co ",
+            "email": "contact@example.com",
+            "priority_id": 1,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json() == {"created": True, "lead_id": 321}
+    assert engine.connection.commits == 1
+    assert engine.connection.rollbacks == 0
+    assert assignments == [(engine.connection.cursor_instance, 321)]
+    params = engine.connection.cursor_instance.insert_parameters
+    assert params["name"] == "Manual Contact"
+    assert params["company"] == "Example Co"
+    assert params["market_source_id"] == 7
+    assert params["source"] == "Manual Lead imports"
+    assert params["priority_id"] == 1
+    source_query = engine.connection.cursor_instance.statements[0]
+    assert "WHERE name = %s" in source_query[0]
+    assert source_query[1] == ("Manual Lead imports",)
+    assert engine.connection.closed is True
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"name": "Invalid123"},
+        {"name": "Manual Contact", "email": "not-an-email"},
+        {"name": "Manual Contact", "phone": "4155552671"},
+    ],
+)
+def test_manual_lead_rejects_invalid_contact_values(monkeypatch, payload):
+    engine = ManualLeadEngine([(7,)])
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).post("/admin/leads", json=payload)
+
+    assert response.status_code == 422
+    assert engine.connection.cursor_instance.statements == []
+
+
+@pytest.mark.parametrize("source_rows", [[], [(7,), (8,)]])
+def test_manual_lead_source_must_resolve_to_one_existing_row(
+    monkeypatch,
+    source_rows,
+):
+    engine = ManualLeadEngine(source_rows)
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+    monkeypatch.setattr(
+        leads,
+        "assign_lead_and_notify",
+        lambda *_args: pytest.fail("Assignment must not run"),
+    )
+
+    response = TestClient(main.app).post(
+        "/admin/leads",
+        json={"name": "Manual Contact"},
+    )
+
+    assert response.status_code == 503
+    assert "missing or ambiguous" in response.json()["detail"]
+    assert engine.connection.commits == 0
+    assert engine.connection.rollbacks == 1
+    assert engine.connection.cursor_instance.insert_parameters is None
+
+
+def test_manual_lead_insert_rolls_back_when_assignment_fails(monkeypatch):
+    engine = ManualLeadEngine([(7,)])
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    def fail_assignment(_cursor, _lead_id):
+        raise leads.LeadAssignmentError("No active Sales Agent is available.")
+
+    monkeypatch.setattr(leads, "assign_lead_and_notify", fail_assignment)
+
+    response = TestClient(main.app).post(
+        "/admin/leads",
+        json={"name": "Manual Contact"},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Unable to assign the new lead."
+    assert engine.connection.cursor_instance.insert_parameters is not None
+    assert engine.connection.commits == 0
+    assert engine.connection.rollbacks == 1
+
+
 def test_admin_can_update_and_delete_lead(monkeypatch):
     monkeypatch.setattr(leads, "engine", MutationEngine())
     main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
@@ -362,12 +615,69 @@ def test_admin_can_update_and_delete_lead(monkeypatch):
         "/admin/leads/1",
         json={"name": "Updated", "market_source_id": 4, "priority_id": 2},
     )
+    delete_engine = DeleteEngine()
+    monkeypatch.setattr(leads, "engine", delete_engine)
     delete_response = client.delete("/admin/leads/1")
+    already_deleted_response = client.delete("/admin/leads/1")
 
     assert update_response.status_code == 200
     assert update_response.json() == {"updated": True, "lead_id": 1}
     assert delete_response.status_code == 200
     assert delete_response.json() == {"deleted": True, "lead_id": 1}
+    assert already_deleted_response.status_code == 404
+    assert already_deleted_response.json()["detail"] == "Lead not found"
+    assert delete_engine.connection.commits == 1
+    assert delete_engine.connection.rollbacks == 1
+
+
+@pytest.mark.parametrize("user_type_id", [auth.SALES_PERSON_USER_TYPE_ID,
+                                          auth.BUSINESS_MANAGER_USER_TYPE_ID])
+def test_non_admin_roles_cannot_delete_lead(monkeypatch, user_type_id):
+    main.app.dependency_overrides[auth.current_user] = lambda: {
+        **ADMIN,
+        "user_type_id": user_type_id,
+    }
+
+    response = TestClient(main.app).delete("/admin/leads/1")
+
+    assert response.status_code == 403
+
+
+def test_admin_delete_returns_404_for_unknown_lead(monkeypatch):
+    engine = DeleteEngine(lead_exists=False)
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).delete("/admin/leads/999")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Lead not found"
+    assert engine.connection.commits == 0
+    assert engine.connection.rollbacks == 1
+
+
+def test_admin_delete_rolls_back_when_related_messages_exist(monkeypatch):
+    engine = DeleteEngine(
+        related_records=[
+            ("public", "lead_messages", "message_lead_id"),
+        ],
+    )
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).delete("/admin/leads/1")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "Lead cannot be deleted because related records exist. "
+        "Remove or archive those records first."
+    )
+    assert engine.connection.commits == 0
+    assert engine.connection.rollbacks == 1
+    assert not any(
+        "DELETE FROM" in statement
+        for statement, _parameters in engine.connection.statements
+    )
 
 
 def test_admin_can_update_lead_with_trimmed_spaced_name(monkeypatch):

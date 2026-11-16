@@ -17,6 +17,7 @@ import backend.whatsapp_webhook as whatsapp_webhook
 
 TEST_DSN = os.getenv("WHATSAPP_WEBHOOK_TEST_DSN")
 TEST_APP_SECRET = "disposable-whatsapp-webhook-integration-secret"
+TEST_WHATSAPP_APP_SECRET = "disposable-dedicated-whatsapp-integration-secret"
 
 
 def _webhook_body(
@@ -59,14 +60,20 @@ def _webhook_body(
     ).encode("utf-8")
 
 
-def _post(client: TestClient, body: bytes):
+def _post(
+    client: TestClient,
+    body: bytes,
+    *,
+    path: str,
+    app_secret: str,
+):
     signature = hmac.new(
-        TEST_APP_SECRET.encode("utf-8"),
+        app_secret.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
     return client.post(
-        "/webhook",
+        path,
         content=body,
         headers={
             "Content-Type": "application/json",
@@ -82,7 +89,19 @@ def _post(client: TestClient, body: bytes):
         "whatsapp_webhook_test PostgreSQL database"
     ),
 )
-def test_whatsapp_capture_and_duplicate_delivery_in_postgres(monkeypatch):
+@pytest.mark.parametrize(
+    ("path", "app_secret"),
+    [
+        ("/webhook", TEST_APP_SECRET),
+        ("/webhooks/whatsapp", TEST_WHATSAPP_APP_SECRET),
+    ],
+    ids=("legacy-webhook", "dedicated-whatsapp-webhook"),
+)
+def test_whatsapp_capture_and_duplicate_delivery_in_postgres(
+    monkeypatch,
+    path,
+    app_secret,
+):
     parsed = urlparse(TEST_DSN)
     assert parsed.hostname in {"127.0.0.1", "localhost", "::1"}
     assert parsed.path == "/whatsapp_webhook_test"
@@ -170,6 +189,7 @@ def test_whatsapp_capture_and_duplicate_delivery_in_postgres(monkeypatch):
             test_user_id = cursor.fetchone()[0]
 
     monkeypatch.setenv("META_APP_SECRET", TEST_APP_SECRET)
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", TEST_WHATSAPP_APP_SECRET)
     monkeypatch.setenv("WHATSAPP_INITIAL_AUTO_REPLY_ENABLED", "false")
     monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", "false")
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", phone_number_id)
@@ -210,9 +230,24 @@ def test_whatsapp_capture_and_duplicate_delivery_in_postgres(monkeypatch):
                     """
                 )
         with TestClient(main.app) as client:
-            first = _post(client, first_event)
-            duplicate = _post(client, first_event)
-            failed_attempt = _post(client, second_event)
+            first = _post(
+                client,
+                first_event,
+                path=path,
+                app_secret=app_secret,
+            )
+            duplicate = _post(
+                client,
+                first_event,
+                path=path,
+                app_secret=app_secret,
+            )
+            failed_attempt = _post(
+                client,
+                second_event,
+                path=path,
+                app_secret=app_secret,
+            )
 
         assert failed_attempt.status_code == 500
         with psycopg.connect(TEST_DSN) as connection:
@@ -230,7 +265,12 @@ def test_whatsapp_capture_and_duplicate_delivery_in_postgres(monkeypatch):
                     """
                 )
         with TestClient(main.app) as client:
-            second = _post(client, second_event)
+            second = _post(
+                client,
+                second_event,
+                path=path,
+                app_secret=app_secret,
+            )
         assert (
             first.status_code
             == duplicate.status_code

@@ -168,11 +168,20 @@ The WhatsApp common automatic reply uses the WhatsApp webhook and Cloud API alre
 
 The initial fixed-text WhatsApp auto-reply is independently controlled by
 `WHATSAPP_INITIAL_AUTO_REPLY_ENABLED` and defaults to `false`. Automated
-no-response follow-up scheduling and sending have been removed. Manual sends
-continue to record provider outcomes and CRM history, but do not schedule or
-cancel follow-up sequences. Historical tables and migrations are retained;
-this change does not alter existing records. `WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED`
-only gates consent diagnostics and does not enable message sending.
+no-response follow-up sending remains disabled. A confirmed manual salesperson
+message schedules persistent Follow-up 1 and Follow-up 2 stages at 24 and 48
+hours from provider acceptance; a newer confirmed manual message replaces the
+previous schedule. A linked, verified customer reply cancels due stages.
+`WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED` only gates consent diagnostics and does
+not enable message sending.
+
+Run the local database-backed worker with
+`python -m backend.whatsapp_followups`. It checks due stages, cancels stages
+that are no longer assigned or have a newer verified reply, and leaves other
+due stages pending. The worker has no WhatsApp sender: no follow-up message is
+sent until a suitable approved template, matching consent campaign, and
+explicitly implemented sending path are available. The scheduling uses the
+existing follow-up tables and requires their migrations to be applied.
 
 For an assigned lead, the first eligible inbound WhatsApp message can trigger
 the existing fixed-text initial auto-reply once. The initial auto-reply is
@@ -240,9 +249,9 @@ are auditable, and do not send messages.
 Revision `20261106_28` adds durable manual-send attempt outcomes, provider
 message IDs, CRM-history reconciliation evidence, and an unresolved-attempt
 index. Revision `20261106_29` uses a PostgreSQL-compatible evidence-reference
-constraint while preserving the 512-character limit.
-Revisions `20261107_30` and `20261107_31` remain as historical schema changes;
-the application no longer has a follow-up sender that uses their stage fields.
+constraint while preserving the 512-character limit. Revisions `20261107_30`
+and `20261107_31` provide follow-up template audit fields; the local scheduler
+uses the follow-up sequence and stage tables, but does not send messages.
 
 An administrator may reconcile a previously claimed inbound event only when
 its verified sender exactly matches the lead's canonical identity. The
@@ -679,6 +688,7 @@ Run the relevant WhatsApp and assignment-reminder regression tests with:
   test_whatsapp_webhook.py `
     test_whatsapp_consent.py `
   test_staff.py `
+  test_whatsapp_followups.py `
   test_assignment_reminders.py
 ```
 
@@ -701,6 +711,21 @@ $env:WHATSAPP_WEBHOOK_TEST_DSN = 'postgresql://<local-user>:<password>@127.0.0.1
 Remove-Item Env:\WHATSAPP_WEBHOOK_TEST_DSN
 ```
 
+The WhatsApp follow-up persistence integration test uses a separate disposable
+database named `whatsapp_followups_test` migrated through `20261112_35`. Set
+`WHATSAPP_FOLLOWUPS_TEST_DSN` to its loopback PostgreSQL DSN to run
+`test_whatsapp_followups_postgres.py`. The test rejects non-loopback hosts and
+other database names, mocks the provider request, and removes its synthetic
+records in a `finally` cleanup.
+
+Run the follow-up persistence test separately:
+
+```powershell
+$env:WHATSAPP_FOLLOWUPS_TEST_DSN = 'postgresql://<local-user>:<password>@127.0.0.1:5432/whatsapp_followups_test'
+.\.venv\Scripts\python.exe -m pytest -q test_whatsapp_followups_postgres.py
+Remove-Item Env:\WHATSAPP_FOLLOWUPS_TEST_DSN
+```
+
 Do not point this test at the CRM, staging, or production database.
 
 ## Webhook mode
@@ -709,8 +734,11 @@ The project also provides a local FastAPI webhook at `GET /webhook` and `POST /w
 
 Set these values in `.env` before starting the server:
 
-- `META_WEBHOOK_VERIFY_TOKEN`: the canonical private Meta webhook verification string, configured in Meta and the backend environment. WhatsApp GET verification accepts the legacy `WHATSAPP_WEBHOOK_VERIFY_TOKEN` only when the canonical key is unset; if both are set, the canonical key takes precedence. POST signature checks independently require `META_APP_SECRET`.
+- `WHATSAPP_WEBHOOK_VERIFY_TOKEN`: the private verification string configured for the dedicated `/webhooks/whatsapp` callback. It takes precedence over `META_WEBHOOK_VERIFY_TOKEN` for that route; the shared token remains available as a fallback and is unchanged for Facebook, Instagram, and legacy `/webhook`.
+- `WHATSAPP_APP_SECRET`: the App Secret for the Meta App subscribed to `/webhooks/whatsapp`, used only to validate POST signatures on that dedicated route. The legacy `/webhook` route continues using `META_APP_SECRET`; leave that setting unchanged for the existing Meta integrations.
 - `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BUSINESS_ACCOUNT_ID`: the connected WhatsApp number and WABA IDs. Incoming WhatsApp events not matching these configured IDs are ignored.
+- `WHATSAPP_ACCESS_TOKEN`: a private token with the required WhatsApp business messaging permission; template listing also requires WhatsApp business management access to the configured WABA. Meta permission grants are not inferred from the token being present.
+- `WHATSAPP_GRAPH_API_VERSION`: required Graph API version in `vNN.N` format, used by WhatsApp messaging and automatic replies. The backend does not silently select a fallback version.
 - `META_TEST_DB_PASSWORD`: your PostgreSQL password. Leave it out of source code and never commit `.env`.
 - `META_TEST_DB_NAME`: keep this as `meta_lead_test_db`.
 
@@ -720,4 +748,4 @@ Start the local webhook server with:
 python test_meta_lead.py --webhook
 ```
 
-Meta webhook verification uses `GET /webhook` with `hub.mode`, `hub.verify_token`, and `hub.challenge`. Lead events are received at `POST /webhook`; the server retrieves each lead from Meta using `leadgen_id`, maps it, and saves it to `public.leads`. WhatsApp incoming messages at the same callback are signature-verified and saved to `public.leads` and `public.lead_messages`; `/webhooks/whatsapp` can be used as a dedicated callback when configured separately. The existing `meta_leads` table is retained for the standalone test commands and is not used as the destination for webhook leads. Duplicate webhook deliveries are ignored using `public.leads.meta_leadgen_id` for Meta lead forms and the WhatsApp processed-message records for WhatsApp.
+Meta webhook verification uses `GET /webhook` with `hub.mode`, `hub.verify_token`, and `hub.challenge`. Lead events are received at `POST /webhook`; the server retrieves each lead from Meta using `leadgen_id`, maps it, and saves it to `public.leads`. The legacy `/webhook` WhatsApp dispatcher retains `META_APP_SECRET` signature validation. The dedicated `/webhooks/whatsapp` callback uses `WHATSAPP_APP_SECRET` for POST signatures and `WHATSAPP_WEBHOOK_VERIFY_TOKEN` for GET verification, and stores messages in `public.leads` and `public.lead_messages`. The existing `meta_leads` table is retained for the standalone test commands and is not used as the destination for webhook leads. Duplicate webhook deliveries are ignored using `public.leads.meta_leadgen_id` for Meta lead forms and the WhatsApp processed-message records for WhatsApp.

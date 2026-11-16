@@ -6,7 +6,7 @@ alembic
 fastapi
 python-multipart
 uvicorn[standard]
-httpx2
+httpx
 PyJWT
 pwdlib[argon2]
 cryptography>=44.0.0

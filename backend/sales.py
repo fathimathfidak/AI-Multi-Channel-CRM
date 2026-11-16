@@ -1,5 +1,6 @@
 """Administrator sales listing and creation routes."""
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -14,6 +15,62 @@ from backend.database import engine
 
 
 router = APIRouter(prefix="/admin/sales", tags=["sales"])
+
+
+def get_sales_pipeline(
+    connection: Any,
+    start_date: datetime | None = None,
+    end_date: datetime | None = None,
+) -> dict[str, int]:
+    lead_filters = []
+    sales_filters = []
+    parameters: dict[str, datetime] = {}
+    if start_date is not None:
+        lead_filters.append("AND l.created_at >= :start_date")
+        sales_filters.append("AND s.created_at >= :start_date")
+        parameters["start_date"] = start_date
+    if end_date is not None:
+        lead_filters.append("AND l.created_at < :end_date")
+        sales_filters.append("AND s.created_at < :end_date")
+        parameters["end_date"] = end_date
+
+    statement = text(
+        f"""
+        /* sales_pipeline */
+        WITH lead_total AS (
+            SELECT COUNT(DISTINCT l.lead_id) AS total_leads
+            FROM public.leads AS l
+            WHERE TRUE {" ".join(lead_filters)}
+        ),
+        sales_by_status AS (
+            SELECT status.id AS sale_status_id, COUNT(s.sale_id) AS sales_count
+            FROM public.sales AS s
+            JOIN public.sale_status AS status ON status.id = s.sale_status
+            WHERE TRUE {" ".join(sales_filters)}
+            GROUP BY status.id
+        )
+        SELECT lead_total.total_leads,
+            COALESCE(MAX(sales_by_status.sales_count)
+                FILTER (WHERE sales_by_status.sale_status_id = 1), 0)
+                AS draft_sales,
+            COALESCE(MAX(sales_by_status.sales_count)
+                FILTER (WHERE sales_by_status.sale_status_id = 2), 0)
+                AS confirmed_sales,
+            COALESCE(MAX(sales_by_status.sales_count)
+                FILTER (WHERE sales_by_status.sale_status_id = 3), 0)
+                AS completed_sales,
+            COALESCE(MAX(sales_by_status.sales_count)
+                FILTER (WHERE sales_by_status.sale_status_id = 4), 0)
+                AS cancelled_sales
+        FROM lead_total
+        LEFT JOIN sales_by_status ON TRUE
+        GROUP BY lead_total.total_leads
+        """
+    )
+    row = connection.execute(statement, parameters).mappings().first()
+    if row is None:
+        raise RuntimeError("Sales pipeline query returned no result")
+    return {key: int(value or 0) for key, value in row.items()}
 
 
 class SaleCreate(BaseModel):
@@ -64,6 +121,14 @@ def list_sales(
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
     return {"sales": [_sale_response(row) for row in rows]}
+
+
+@router.get("/pipeline")
+def sales_pipeline(
+    _user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, int]:
+    with engine.connect() as connection:
+        return get_sales_pipeline(connection)
 
 
 @router.get("/options")
