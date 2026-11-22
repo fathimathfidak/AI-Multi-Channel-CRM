@@ -217,9 +217,16 @@ def teardown_function():
 def configure_instagram(monkeypatch):
     engine = IntegrationEngine()
     monkeypatch.setattr(instagram, "engine", engine)
-    monkeypatch.setattr(instagram, "meta_app_id", lambda: "test-app-id")
-    monkeypatch.setattr(instagram, "meta_app_secret",
-                        lambda: "test-app-secret")
+    monkeypatch.setattr(
+        instagram,
+        "instagram_app_id",
+        lambda: "instagram-specific-test-app-id",
+    )
+    monkeypatch.setattr(
+        instagram,
+        "instagram_app_secret",
+        lambda: "instagram-specific-test-app-secret",
+    )
     monkeypatch.setattr(
         instagram,
         "instagram_redirect_uri",
@@ -266,6 +273,7 @@ def test_oauth_start_returns_login_url_and_stores_hashed_state(monkeypatch):
     auth_url = result.json()["authorization_url"]
     query = parse_qs(urlparse(auth_url).query)
     raw_state = query["state"][0]
+    assert query["client_id"] == ["instagram-specific-test-app-id"]
     assert query["scope"] == [
         "instagram_business_basic,instagram_business_manage_comments,instagram_business_content_publish"
     ]
@@ -354,11 +362,28 @@ def test_oauth_exchange_stores_encrypted_token_and_safe_status(monkeypatch):
         "user_id": "ig-account-100",
         "permissions": ["instagram_business_basic"],
     })
+    token_exchange_requests = []
+
+    def mock_token_exchange(url, data=None, params=None, timeout=None):
+        token_exchange_requests.append({
+            "url": url,
+            "data": data,
+            "params": params,
+        })
+        return short_response
+
     monkeypatch.setattr(
-        instagram.requests, "post", lambda *_args, **_kwargs: short_response
+        instagram.requests, "post", mock_token_exchange
     )
-    monkeypatch.setattr(instagram.requests, "get", lambda *_args,
-                        **_kwargs: response(next(get_payloads)))
+
+    def mock_get(url, params=None, timeout=None):
+        token_exchange_requests.append({
+            "url": url,
+            "params": params,
+        })
+        return response(next(get_payloads))
+
+    monkeypatch.setattr(instagram.requests, "get", mock_get)
 
     callback_path = (
         f"/integrations/instagram/callback?state={raw_state}"
@@ -369,6 +394,18 @@ def test_oauth_exchange_stores_encrypted_token_and_safe_status(monkeypatch):
 
     assert callback.status_code == 303
     assert "instagram=connected" in callback.headers["location"]
+    assert token_exchange_requests[0]["url"] == (
+        "https://api.instagram.com/oauth/access_token"
+    )
+    assert token_exchange_requests[0]["data"]["client_id"] == (
+        "instagram-specific-test-app-id"
+    )
+    assert token_exchange_requests[0]["data"]["client_secret"] == (
+        "instagram-specific-test-app-secret"
+    )
+    assert token_exchange_requests[1]["params"]["client_secret"] == (
+        "instagram-specific-test-app-secret"
+    )
     assert status.status_code == 200
     body = status.json()
     assert body["connected"] is True

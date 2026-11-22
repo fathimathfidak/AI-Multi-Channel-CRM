@@ -16,7 +16,7 @@ import requests
 from sqlalchemy import text
 
 from backend.ai_service import generate_product_reply
-from backend.config import meta_app_secret, meta_graph_api_version
+from backend.config import instagram_app_secret, meta_graph_api_version
 from backend.database import engine
 from backend.instagram_integration import (
     REQUEST_TIMEOUT_SECONDS,
@@ -521,7 +521,7 @@ async def receive_instagram_webhook(
 ) -> dict[str, Any]:
     """Process Instagram comment events and acknowledge webhook delivery."""
     try:
-        app_secret = meta_app_secret()
+        app_secret = instagram_app_secret()
     except RuntimeError as error:
         raise HTTPException(
             status_code=503,

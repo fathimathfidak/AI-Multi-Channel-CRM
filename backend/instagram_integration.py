@@ -16,9 +16,9 @@ from sqlalchemy import text
 from backend.auth import admin_user
 from backend.config import (
     frontend_base_url,
+    instagram_app_id,
+    instagram_app_secret,
     instagram_redirect_uri,
-    meta_app_id,
-    meta_app_secret,
     meta_graph_api_version,
 )
 from backend.database import engine
@@ -84,7 +84,11 @@ def _safe_frontend_redirect(result: str) -> RedirectResponse:
 
 def _oauth_settings() -> tuple[str, str, str]:
     try:
-        return meta_app_id(), meta_app_secret(), instagram_redirect_uri()
+        return (
+            instagram_app_id(),
+            instagram_app_secret(),
+            instagram_redirect_uri(),
+        )
     except RuntimeError as error:
         raise HTTPException(
             status_code=503,

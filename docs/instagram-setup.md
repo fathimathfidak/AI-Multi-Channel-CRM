@@ -6,16 +6,16 @@ This phase supports connecting an Instagram Professional account, retrieving its
 
 1. Create or select a Meta Developer app with the Instagram product and Business Login for Instagram configured.
 2. In the Instagram Business Login settings, register the exact OAuth redirect URI configured by `INSTAGRAM_REDIRECT_URI`. For local development, use the reachable backend callback URL; production must use the deployed HTTPS callback URL.
-3. Configure an Instagram App ID and Instagram App Secret. Supply these only to the backend as `META_APP_ID` and `META_APP_SECRET`.
-4. Request `instagram_business_basic` and `instagram_business_manage_comments`. Do not request content publishing, messaging, or other scopes for this feature.
+3. Configure the Instagram App ID and Instagram App Secret shown in the Instagram Business Login settings. Supply them only to the backend as `INSTAGRAM_APP_ID` and `INSTAGRAM_APP_SECRET`; do not use the parent Meta App credentials from `META_APP_ID` and `META_APP_SECRET`.
+4. Request `instagram_business_basic`, `instagram_business_manage_comments`, and `instagram_business_content_publish`. The CRM reads account media, manages comments, and publishes product media. It does not currently use Instagram messaging.
 5. Add an Instagram Business or Creator account as a test account and grant the app access. Personal Instagram accounts are not supported.
 
 ## Backend Environment
 
 Set these server-side values before starting the backend:
 
-- `META_APP_ID`: Instagram App ID from Meta App Dashboard.
-- `META_APP_SECRET`: Instagram App Secret from Meta App Dashboard. Never expose it to the frontend.
+- `INSTAGRAM_APP_ID`: Instagram-specific App ID from the Instagram Business Login settings.
+- `INSTAGRAM_APP_SECRET`: Instagram App Secret from those settings. Never expose it to the frontend or logs.
 - `INSTAGRAM_REDIRECT_URI`: exact registered callback URL ending in `/integrations/instagram/callback`.
 - `META_GRAPH_API_VERSION`: Graph API version, default `v25.0`.
 - `INSTAGRAM_TOKEN_ENCRYPTION_KEY`: Fernet key used to encrypt stored account tokens.
@@ -23,11 +23,13 @@ Set these server-side values before starting the backend:
 
 Instagram webhook POST notifications must include Meta's
 `X-Hub-Signature-256` header. The backend validates its SHA-256 HMAC against
-the exact raw request body using this Instagram app's `META_APP_SECRET` before
-parsing or processing events. Keep that secret configured in the backend;
-requests fail closed if it is missing or the signature is invalid. The
+the exact raw request body using this Instagram app's
+`INSTAGRAM_APP_SECRET` before parsing or processing events. Requests fail
+closed if it is missing or the signature is invalid. The shared
 `META_WEBHOOK_VERIFY_TOKEN` remains the separate value used only for the GET
-subscription verification challenge.
+subscription verification challenge. `META_APP_ID` and `META_APP_SECRET`
+remain unchanged for Facebook, WhatsApp Embedded Signup, and the legacy shared
+webhook path.
 
 Generate an encryption key in a trusted environment and transfer it to the backend secret store; do not commit it:
 

@@ -10,12 +10,14 @@ import backend.instagram_webhook as webhook
 import backend.main as main
 
 
-TEST_META_APP_SECRET = "instagram-webhook-test-secret"
+TEST_INSTAGRAM_APP_SECRET = "instagram-webhook-test-secret"
+TEST_SHARED_META_APP_SECRET = "shared-meta-webhook-test-secret"
 
 
 @pytest.fixture(autouse=True)
-def configure_meta_app_secret(monkeypatch):
-    monkeypatch.setenv("META_APP_SECRET", TEST_META_APP_SECRET)
+def configure_instagram_app_secret(monkeypatch):
+    monkeypatch.setenv("META_APP_SECRET", TEST_SHARED_META_APP_SECRET)
+    monkeypatch.setenv("INSTAGRAM_APP_SECRET", TEST_INSTAGRAM_APP_SECRET)
 
 
 class Result:
@@ -156,7 +158,7 @@ def _mock_response(payload, ok=True, status_code=200):
 def _signed_post(client, payload):
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     digest = hmac.new(
-        TEST_META_APP_SECRET.encode("utf-8"),
+        TEST_INSTAGRAM_APP_SECRET.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
