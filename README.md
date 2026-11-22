@@ -735,7 +735,7 @@ The project also provides a local FastAPI webhook at `GET /webhook` and `POST /w
 Set these values in `.env` before starting the server:
 
 - `WHATSAPP_WEBHOOK_VERIFY_TOKEN`: the private verification string configured for the dedicated `/webhooks/whatsapp` callback. It takes precedence over `META_WEBHOOK_VERIFY_TOKEN` for that route; the shared token remains available as a fallback and is unchanged for Facebook, Instagram, and legacy `/webhook`.
-- `WHATSAPP_APP_SECRET`: the App Secret for the Meta App subscribed to `/webhooks/whatsapp`, used only to validate POST signatures on that dedicated route. The legacy `/webhook` route continues using `META_APP_SECRET`; leave that setting unchanged for the existing Meta integrations.
+- `WHATSAPP_APP_SECRET`: the App Secret for the Meta App subscribed to `/webhooks/whatsapp`, used only to validate POST signatures on that dedicated route. The legacy `/webhook` route and Facebook integration continue using `META_APP_SECRET`; Instagram uses its separate `INSTAGRAM_APP_SECRET`. Leave shared Meta settings unchanged when configuring Instagram.
 - `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BUSINESS_ACCOUNT_ID`: the connected WhatsApp number and WABA IDs. Incoming WhatsApp events not matching these configured IDs are ignored.
 - `WHATSAPP_ACCESS_TOKEN`: a private token with the required WhatsApp business messaging permission; template listing also requires WhatsApp business management access to the configured WABA. Meta permission grants are not inferred from the token being present.
 - `WHATSAPP_GRAPH_API_VERSION`: required Graph API version in `vNN.N` format, used by WhatsApp messaging and automatic replies. The backend does not silently select a fallback version.

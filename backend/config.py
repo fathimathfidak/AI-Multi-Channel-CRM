@@ -257,6 +257,14 @@ def meta_app_secret() -> str:
     return _required_setting("META_APP_SECRET")
 
 
+def instagram_app_id() -> str:
+    return _required_setting("INSTAGRAM_APP_ID")
+
+
+def instagram_app_secret() -> str:
+    return _required_setting("INSTAGRAM_APP_SECRET")
+
+
 def whatsapp_app_secret() -> str:
     return _required_setting("WHATSAPP_APP_SECRET")
 

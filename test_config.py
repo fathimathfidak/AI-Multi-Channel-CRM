@@ -1,10 +1,30 @@
 import pytest
 
 from backend.config import (
+    instagram_app_id,
+    instagram_app_secret,
     whatsapp_app_secret,
     whatsapp_graph_api_version,
     whatsapp_webhook_verify_token,
 )
+
+
+def test_instagram_app_credentials_are_required_and_separate(monkeypatch):
+    monkeypatch.setenv("META_APP_ID", "shared-meta-app-id")
+    monkeypatch.setenv("META_APP_SECRET", "shared-meta-app-secret")
+    monkeypatch.setenv("INSTAGRAM_APP_ID", "instagram-specific-app-id")
+    monkeypatch.setenv("INSTAGRAM_APP_SECRET", "instagram-specific-app-secret")
+
+    assert instagram_app_id() == "instagram-specific-app-id"
+    assert instagram_app_secret() == "instagram-specific-app-secret"
+
+    monkeypatch.delenv("INSTAGRAM_APP_ID")
+    with pytest.raises(RuntimeError, match="INSTAGRAM_APP_ID"):
+        instagram_app_id()
+
+    monkeypatch.delenv("INSTAGRAM_APP_SECRET")
+    with pytest.raises(RuntimeError, match="INSTAGRAM_APP_SECRET"):
+        instagram_app_secret()
 
 
 def test_whatsapp_app_secret_is_required(monkeypatch):
