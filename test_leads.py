@@ -436,6 +436,116 @@ def test_admin_leads_page_two_returns_next_older_page(monkeypatch):
     assert body["has_next"] is False
 
 
+def test_admin_leads_combines_filters_before_paginating(monkeypatch):
+    fake_engine = FakeEngine(
+        [lead_row(51, datetime(2026, 9, 15, 12, 0))],
+        51,
+    )
+    client = client_with_admin(
+        monkeypatch,
+        fake_engine.connection.rows,
+        51,
+        fake_engine=fake_engine,
+    )
+
+    response = client.get(
+        "/admin/leads?page=2&page_size=10&search=Jamie+Smith"
+        "&market_source_id=5&priority_id=2"
+        "&from_date=2026-09-01&to_date=2026-09-30"
+        "&assignment_status=assigned&salesperson_id=22"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["current_page"] == 2
+    assert body["page_size"] == 10
+    assert body["total_count"] == 51
+    assert body["total_pages"] == 6
+    count_sql, leads_sql = map(str, fake_engine.connection.statements)
+    for sql in (count_sql, leads_sql):
+        assert all(
+            f"leads.{field}" in sql
+            for field in ("name", "phone", "email", "company")
+        )
+        assert "leads.market_source_id" in sql
+        assert "leads.priority_id" in sql
+        assert "leads.created_at" in sql
+        assert "lead_assignments.unassigned_at IS NULL" in sql
+        assert "lead_assignments.user_id" in sql
+        assert "Jamie Smith" not in sql
+
+    count_params = fake_engine.connection.statements[0].compile().params
+    lead_params = fake_engine.connection.statements[1].compile().params
+    assert "%Jamie Smith%" in count_params.values()
+    assert 5 in count_params.values()
+    assert 2 in count_params.values()
+    assert 22 in count_params.values()
+    assert "%Jamie Smith%" in lead_params.values()
+    assert 10 in lead_params.values()
+
+
+def test_admin_leads_rejects_conflicting_assignment_filters(monkeypatch):
+    fake_engine = FakeEngine([], 0)
+    client = client_with_admin(
+        monkeypatch,
+        [],
+        0,
+        fake_engine=fake_engine,
+    )
+
+    response = client.get(
+        "/admin/leads?assignment_status=unassigned&salesperson_id=22"
+    )
+
+    assert response.status_code == 422
+    assert fake_engine.connection.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("assignment_status", "is_unassigned"),
+    [("assigned", False), ("unassigned", True)],
+)
+def test_admin_assignment_state_filters_use_active_assignments(
+    monkeypatch,
+    assignment_status,
+    is_unassigned,
+):
+    fake_engine = FakeEngine([], 0)
+    client = client_with_admin(
+        monkeypatch,
+        [],
+        0,
+        fake_engine=fake_engine,
+    )
+
+    response = client.get(
+        f"/admin/leads?assignment_status={assignment_status}"
+    )
+
+    assert response.status_code == 200
+    sql = str(fake_engine.connection.statements[0]).upper()
+    assert "EXISTS" in sql
+    assert "LEAD_ASSIGNMENTS.UNASSIGNED_AT IS NULL" in sql
+    assert ("NOT" in sql) is is_unassigned
+
+
+def test_admin_leads_rejects_reversed_date_range(monkeypatch):
+    fake_engine = FakeEngine([], 0)
+    client = client_with_admin(
+        monkeypatch,
+        [],
+        0,
+        fake_engine=fake_engine,
+    )
+
+    response = client.get(
+        "/admin/leads?from_date=2026-09-30&to_date=2026-09-01"
+    )
+
+    assert response.status_code == 422
+    assert fake_engine.connection.calls == 0
+
+
 def test_admin_leads_empty_table(monkeypatch):
     response = client_with_admin(monkeypatch, [], 0).get("/admin/leads")
     assert response.status_code == 200
@@ -469,6 +579,63 @@ def test_admin_leads_loads_when_canonical_phone_column_is_not_migrated(
     assert response.json()["leads"][0]["canonical_phone"] is None
     lead_query = str(fake_engine.connection.statements[1])
     assert "leads.canonical_phone" not in lead_query
+
+
+def test_admin_lead_options_include_active_salespersons(monkeypatch):
+    class OptionsConnection:
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement):
+            sql = str(statement)
+            self.statements.append(sql)
+            if "market_sources" in sql:
+                rows = [{"market_source_id": 5, "name": "WhatsApp"}]
+            elif "priority" in sql:
+                rows = [{"priority_id": 2, "name": "HOT"}]
+            else:
+                rows = [{
+                    "user_id": 22,
+                    "first_name": "Jamie",
+                    "last_name": "Smith",
+                }]
+            return FakeResult(rows=rows)
+
+    class OptionsEngine:
+        def __init__(self):
+            self.connection = OptionsConnection()
+
+        def connect(self):
+            return self.connection
+
+    engine = OptionsEngine()
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).get("/admin/lead-options")
+
+    assert response.status_code == 200
+    assert response.json()["market_sources"] == [
+        {"market_source_id": 5, "name": "WhatsApp"},
+    ]
+    assert response.json()["priorities"] == [
+        {"priority_id": 2, "name": "HOT"},
+    ]
+    assert response.json()["sales_persons"] == [{
+        "user_id": 22,
+        "first_name": "Jamie",
+        "last_name": "Smith",
+    }]
+    sales_person_query = engine.connection.statements[-1]
+    assert "users.user_type_id" in sales_person_query
+    assert "users.status" in sales_person_query
+    assert "users.password" not in sales_person_query
 
 
 def test_lead_mutations_require_admin():

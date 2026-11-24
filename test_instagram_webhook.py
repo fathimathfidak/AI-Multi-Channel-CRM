@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 from datetime import datetime, timezone
 from importlib import import_module
 from fastapi.testclient import TestClient
@@ -10,13 +11,13 @@ import backend.instagram_webhook as webhook
 import backend.main as main
 
 
-TEST_INSTAGRAM_APP_SECRET = "instagram-webhook-test-secret"
-TEST_SHARED_META_APP_SECRET = "shared-meta-webhook-test-secret"
+TEST_INSTAGRAM_APP_SECRET = "instagram-oauth-test-secret"
+TEST_META_APP_SECRET = "parent-meta-webhook-test-secret"
 
 
 @pytest.fixture(autouse=True)
-def configure_instagram_app_secret(monkeypatch):
-    monkeypatch.setenv("META_APP_SECRET", TEST_SHARED_META_APP_SECRET)
+def configure_webhook_secrets(monkeypatch):
+    monkeypatch.setenv("META_APP_SECRET", TEST_META_APP_SECRET)
     monkeypatch.setenv("INSTAGRAM_APP_SECRET", TEST_INSTAGRAM_APP_SECRET)
 
 
@@ -124,6 +125,7 @@ class WebhookEngine:
 
 def _webhook_payload(comment_id, text, from_id, from_username, media_id="med-1", account_id="acc-1"):
     return {
+        "object": "instagram",
         "entry": [
             {
                 "id": account_id,
@@ -158,7 +160,7 @@ def _mock_response(payload, ok=True, status_code=200):
 def _signed_post(client, payload):
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     digest = hmac.new(
-        TEST_INSTAGRAM_APP_SECRET.encode("utf-8"),
+        TEST_META_APP_SECRET.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
@@ -218,7 +220,7 @@ def test_customer_comment_generates_and_sends_single_reply(monkeypatch):
     assert engine.connection.processed["rep-101"] == "self"
 
 
-def test_duplicate_customer_comment_is_skipped(monkeypatch):
+def test_duplicate_customer_comment_is_skipped(monkeypatch, caplog):
     engine = WebhookEngine()
     requests_sent = []
 
@@ -245,15 +247,124 @@ def test_duplicate_customer_comment_is_skipped(monkeypatch):
         from_username="prospective_buyer",
     )
 
-    first_result = _signed_post(client, payload)
-    second_result = _signed_post(client, payload)
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        first_result = _signed_post(client, payload)
+        second_result = _signed_post(client, payload)
 
     assert first_result.status_code == 200
     assert second_result.status_code == 200
     assert len(requests_sent) == 1
+    assert "claim_result=duplicate" in caplog.text
+    assert "worker_scheduled=false" in caplog.text
+    assert "comm-2" not in caplog.text
 
 
-def test_self_authored_comment_by_id_is_skipped(monkeypatch):
+def test_webhook_diagnostics_cover_safe_processing_stages(
+    monkeypatch,
+    caplog,
+):
+    engine = WebhookEngine()
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "private-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda *_args: "private-reply-text",
+    )
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *_args, **_kwargs: _mock_response(
+            {"id": "private-reply-id"},
+            status_code=200,
+        ),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="private-comment-id",
+        text="private comment text",
+        from_id="private-customer-id",
+        from_username="private-customer-name",
+        media_id="med-1",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        response = _signed_post(client, payload)
+
+    diagnostic_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == webhook.__name__
+        and "Instagram webhook diagnostic" in record.getMessage()
+    ]
+    request_ids = {
+        line.split("request_id=", 1)[1].split()[0]
+        for line in diagnostic_lines
+    }
+
+    assert response.status_code == 200
+    assert len(request_ids) == 1
+    assert len(next(iter(request_ids))) == 32
+    assert all("event_index=" in line for line in diagnostic_lines)
+    assert "object_type=instagram entries=1 changes=1 fields=comments" in caplog.text
+    assert "entry_id_state=nonzero" in caplog.text
+    assert "claim_result=claimed" in caplog.text
+    assert "account_match=true" in caplog.text
+    assert "worker_scheduled=true" in caplog.text
+    assert "self_comment_check=false" in caplog.text
+    assert "product_match=true" in caplog.text
+    assert "ai_result=success" in caplog.text
+    assert "http_status=200" in caplog.text
+    assert "result=success" in caplog.text
+    for private_value in (
+        "acc-1",
+        "private-comment-id",
+        "private-customer-id",
+        "private-customer-name",
+        "med-1",
+        "private comment text",
+        "private-token",
+        "private-reply-text",
+        "private-reply-id",
+        TEST_META_APP_SECRET,
+        TEST_INSTAGRAM_APP_SECRET,
+    ):
+        assert private_value not in caplog.text
+
+
+def test_zero_entry_id_is_diagnosed_without_logging_identifiers(
+    monkeypatch,
+    caplog,
+):
+    engine = WebhookEngine()
+    monkeypatch.setattr(webhook, "engine", engine)
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="private-zero-id-comment",
+        text="private comment text",
+        from_id="private-customer-id",
+        from_username="private-customer-name",
+        account_id="0",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        response = _signed_post(client, payload)
+
+    assert response.status_code == 200
+    assert engine.connection.processed["private-zero-id-comment"] == "skipped"
+    assert "entry_id_state=zero" in caplog.text
+    assert "account_match=false" in caplog.text
+    assert "result=skipped reason=account_not_matched" in caplog.text
+    assert "private-zero-id-comment" not in caplog.text
+    assert "private-customer-id" not in caplog.text
+    assert "private-customer-name" not in caplog.text
+    assert "private comment text" not in caplog.text
+
+
+def test_self_authored_comment_by_id_is_skipped(monkeypatch, caplog):
     engine = WebhookEngine()
     requests_sent = []
     ai_calls = []
@@ -282,6 +393,7 @@ def test_self_authored_comment_by_id_is_skipped(monkeypatch):
 
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
+    assert "Automated reply text" not in caplog.text
     assert len(requests_sent) == 0
     assert len(ai_calls) == 0
     assert engine.connection.processed["self-comm-1"] == "self"
@@ -345,6 +457,90 @@ def test_webhook_verification(monkeypatch):
     assert valid.status_code == 200
     assert valid.text == "11223344"
     assert invalid.status_code == 403
+
+
+def test_webhook_signature_rejects_missing_header_and_logs_reason(
+    caplog,
+):
+    client = TestClient(main.app)
+    body = json.dumps(_webhook_payload(
+        "missing-signature",
+        "Comment",
+        "buyer-1",
+        "buyer",
+    )).encode("utf-8")
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        response = client.post(
+            "/instagram/webhook",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 401
+    assert "reason=missing" in caplog.text
+    assert TEST_META_APP_SECRET not in caplog.text
+    assert TEST_INSTAGRAM_APP_SECRET not in caplog.text
+
+
+def test_webhook_signature_rejects_invalid_header_and_logs_reason(caplog):
+    client = TestClient(main.app)
+    body = json.dumps(_webhook_payload(
+        "invalid-signature",
+        "Comment",
+        "buyer-1",
+        "buyer",
+    )).encode("utf-8")
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        response = client.post(
+            "/instagram/webhook",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": "sha256=" + "0" * 64,
+            },
+        )
+
+    assert response.status_code == 401
+    assert "reason=mismatch" in caplog.text
+    assert TEST_META_APP_SECRET not in caplog.text
+    assert TEST_INSTAGRAM_APP_SECRET not in caplog.text
+
+
+def test_comment_events_accept_only_instagram_comments():
+    payload = _webhook_payload(
+        "comment-1",
+        "Comment",
+        "buyer-1",
+        "buyer",
+    )
+    payload["entry"][0]["changes"].append({
+        "field": "messages",
+        "value": {"text": "not a comment"},
+    })
+
+    events = webhook._comment_events(payload)
+    non_instagram_payload = {**payload, "object": "page"}
+
+    assert len(events) == 1
+    assert events[0]["comment_id"] == "comment-1"
+    assert webhook._comment_events(non_instagram_payload) == []
+
+
+def test_webhook_diagnostic_shape_sanitizes_unrecognized_labels():
+    summary = webhook._webhook_diagnostic_shape({
+        "object": "unrecognized-object-value",
+        "entry": [
+            {
+                "changes": [
+                    {"field": "unrecognized-field-value"},
+                ],
+            }
+        ],
+    })
+
+    assert summary == ("other", 1, 1, "other")
 
 
 def test_ai_failure_records_failed_status(monkeypatch):

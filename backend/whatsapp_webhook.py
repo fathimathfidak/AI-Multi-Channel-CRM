@@ -14,11 +14,13 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 import psycopg
 import requests
+from psycopg.types.json import Jsonb
 
 from backend.config import (
     meta_app_secret,
     whatsapp_initial_auto_reply_enabled,
     whatsapp_app_secret,
+    whatsapp_embedded_signup_enabled,
     whatsapp_graph_api_version,
     whatsapp_webhook_verify_token,
 )
@@ -91,6 +93,20 @@ def _webhook_app_secret(request: Request) -> str:
     return whatsapp_app_secret()
 
 
+def _validated_referral(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        logger.warning("Ignoring malformed WhatsApp referral metadata")
+        return None
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed WhatsApp referral metadata")
+        return None
+    return value
+
+
 def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract message metadata from WhatsApp webhook payloads."""
     events: list[dict[str, Any]] = []
@@ -98,40 +114,15 @@ def _message_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     configured_business_account_id = os.getenv(
         "WHATSAPP_BUSINESS_ACCOUNT_ID"
     )
+    registry_enabled = whatsapp_embedded_signup_enabled()
+    registered_connections: dict[str, dict[str, Any]] = {}
+    if registry_enabled:
+        from backend.whatsapp_connections import active_connection_index
+
+        registered_connections = active_connection_index()
     entries = payload.get("entry", [])
     if not isinstance(entries, list):
         return events
-
-
-def _is_not_interested_message(
-        message_type: Any,
-        message_text: Any,
-) -> bool:
-        if message_type != "text" or not isinstance(message_text, str):
-            return False
-        normalized = " ".join(
-            message_text.replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")
-            .casefold()
-            .split()
-        )
-        return NOT_INTERESTED_MESSAGE_PATTERN.fullmatch(normalized) is not None
-
-
-def _is_explicit_whatsapp_reengagement(
-        message_type: Any,
-        message_text: Any,
-) -> bool:
-        if message_type != "text" or not isinstance(message_text, str):
-            return False
-        normalized = " ".join(
-            message_text.replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")
-            .casefold()
-            .split()
-        )
-        return (
-            WHATSAPP_REENGAGEMENT_MESSAGE_PATTERN.fullmatch(normalized)
-            is not None
-        )
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -139,6 +130,10 @@ def _is_explicit_whatsapp_reengagement(
         if (
             configured_business_account_id
             and entry.get("id") != configured_business_account_id
+            and entry.get("id") not in {
+                connection["whatsapp_business_account_id"]
+                for connection in registered_connections.values()
+            }
         ):
             logger.warning(
                 "Ignoring WhatsApp webhook event for an unconfigured "
@@ -166,8 +161,16 @@ def _is_explicit_whatsapp_reengagement(
                 else None
             )
             if (
-                configured_phone_number_id
-                and phone_number_id != configured_phone_number_id
+                (
+                    registry_enabled
+                    and phone_number_id not in registered_connections
+                    and phone_number_id != configured_phone_number_id
+                )
+                or (
+                    not registry_enabled
+                    and configured_phone_number_id
+                    and phone_number_id != configured_phone_number_id
+                )
             ):
                 logger.warning(
                     "Ignoring WhatsApp webhook event for an unconfigured "
@@ -199,12 +202,25 @@ def _is_explicit_whatsapp_reengagement(
                 )
                 profile = contact.get("profile", {})
                 text = message.get("text")
+                referral = _validated_referral(message.get("referral"))
                 events.append({
                     "sender": sender,
                     "business_phone": business_phone,
+                    "phone_number_id": phone_number_id,
+                    "connection_id": (
+                        registered_connections.get(phone_number_id, {}).get(
+                            "connection_id"
+                        )
+                    ),
+                    "connection_type": (
+                        registered_connections.get(phone_number_id, {}).get(
+                            "connection_type", "legacy"
+                        )
+                    ),
                     "message_id": message.get("id"),
                     "message_type": message.get("type"),
                     "text": text.get("body") if isinstance(text, dict) else None,
+                    "referral": referral,
                     "timestamp": message.get("timestamp"),
                     "profile_name": (
                         profile.get("name")
@@ -213,6 +229,33 @@ def _is_explicit_whatsapp_reengagement(
                     ),
                 })
     return events
+
+
+def _is_not_interested_message(
+    message_type: Any,
+    message_text: Any,
+) -> bool:
+    if message_type != "text" or not isinstance(message_text, str):
+        return False
+    normalized = " ".join(
+        message_text.replace("\u2019", "'").casefold().split()
+    )
+    return NOT_INTERESTED_MESSAGE_PATTERN.fullmatch(normalized) is not None
+
+
+def _is_explicit_whatsapp_reengagement(
+    message_type: Any,
+    message_text: Any,
+) -> bool:
+    if message_type != "text" or not isinstance(message_text, str):
+        return False
+    normalized = " ".join(
+        message_text.replace("\u2019", "'").casefold().split()
+    )
+    return (
+        WHATSAPP_REENGAGEMENT_MESSAGE_PATTERN.fullmatch(normalized)
+        is not None
+    )
 
 
 def _message_datetime(timestamp: Any) -> datetime | None:
@@ -407,22 +450,47 @@ def _insert_message(
     lead_id: int,
     sales_person_id: int | None,
 ) -> bool:
-    cursor.execute(
-        """
-        INSERT INTO public.lead_messages
-            (messages, message_datetime, message_lead_id,
-             message_sales_person_id)
-        VALUES (%(messages)s, COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
-                %(message_lead_id)s, %(message_sales_person_id)s)
-        RETURNING 1
-        """,
-        {
-            "messages": event.get("text"),
-            "message_datetime": _message_datetime(event.get("timestamp")),
-            "message_lead_id": lead_id,
-            "message_sales_person_id": sales_person_id,
-        },
-    )
+    values = {
+        "messages": event.get("text"),
+        "message_datetime": _message_datetime(event.get("timestamp")),
+        "message_lead_id": lead_id,
+        "message_sales_person_id": sales_person_id,
+        "connection_id": event.get("connection_id"),
+        "whatsapp_referral": (
+            Jsonb(event["referral"])
+            if isinstance(event.get("referral"), dict)
+            else None
+        ),
+    }
+    if whatsapp_embedded_signup_enabled():
+        cursor.execute(
+            """
+            INSERT INTO public.lead_messages
+                (messages, message_datetime, message_lead_id,
+                 message_sales_person_id, whatsapp_connection_id,
+                 whatsapp_referral)
+            VALUES (%(messages)s,
+                    COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
+                    %(message_lead_id)s, %(message_sales_person_id)s,
+                    %(connection_id)s, %(whatsapp_referral)s)
+            RETURNING 1
+            """,
+            values,
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO public.lead_messages
+                (messages, message_datetime, message_lead_id,
+                 message_sales_person_id, whatsapp_referral)
+            VALUES (%(messages)s,
+                    COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
+                    %(message_lead_id)s, %(message_sales_person_id)s,
+                    %(whatsapp_referral)s)
+            RETURNING 1
+            """,
+            values,
+        )
     return cursor.fetchone() is not None
 
 
@@ -435,6 +503,7 @@ def _claim_incoming_message(
     sender_e164: str,
     message_type: str,
     message_text: str | None,
+    connection_id: int | None = None,
 ) -> bool:
     cursor.execute(
         """
@@ -458,6 +527,18 @@ def _claim_incoming_message(
     )
     result = cursor.fetchone()
     if result is not None and result[0] is True:
+        if connection_id is not None:
+            cursor.execute(
+                """
+                UPDATE public.whatsapp_processed_messages
+                SET whatsapp_connection_id = %(connection_id)s
+                WHERE message_id = %(message_id)s
+                """,
+                {
+                    "connection_id": connection_id,
+                    "message_id": message_id,
+                },
+            )
         return True
 
     cursor.execute(
@@ -727,6 +808,7 @@ def _process_event(
                 sender_e164=phone,
                 message_type=message_type,
                 message_text=message_text,
+                connection_id=event.get("connection_id"),
             )
         else:
             cursor.execute(
@@ -818,6 +900,7 @@ def _process_event(
         cursor,
         lead_id=lead_id,
         inbound_at=provider_message_at or received_at,
+        connection_id=event.get("connection_id"),
         reason=(
             "customer_not_interested"
             if is_not_interested
@@ -832,10 +915,13 @@ def _process_event(
         cursor.execute(
             """
             SELECT public.record_whatsapp_followup_not_interested(
-                %(message_id)s
+                %(message_id)s, %(message_text)s
             )
             """,
-            {"message_id": message_id},
+            {
+                "message_id": message_id,
+                "message_text": message_text,
+            },
         )
         result = cursor.fetchone()
         logger.info(
@@ -848,10 +934,14 @@ def _process_event(
         cursor.execute(
             """
             SELECT public.clear_whatsapp_followup_suppression(
-                %(lead_id)s, %(message_id)s
+                %(lead_id)s, %(message_id)s, %(message_text)s
             )
             """,
-            {"lead_id": lead_id, "message_id": message_id},
+            {
+                "lead_id": lead_id,
+                "message_id": message_id,
+                "message_text": message_text,
+            },
         )
         result = cursor.fetchone()
         logger.info(
@@ -875,6 +965,7 @@ def _process_event(
         or sales_person_id is None
         or message_id is None
         or is_customer_opt_out
+        or event.get("connection_type") == "coexistence"
         or not _is_within_customer_service_window(provider_message_at)
     ):
         return True, None, message_stored
@@ -1227,11 +1318,19 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
         )
 
     events = _message_events(payload)
+    coexistence_events = 0
+    if whatsapp_embedded_signup_enabled():
+        from backend.whatsapp_embedded_signup import (
+            audit_coexistence_webhooks,
+        )
+
+        coexistence_events = audit_coexistence_webhooks(payload)
     if not events:
         return {
             "received": True,
             "message_events": 0,
             "stored_messages": 0,
+            "coexistence_events_recorded": coexistence_events,
             "messages": [],
         }
 
@@ -1276,6 +1375,7 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
         "received": True,
         "message_events": len(events),
         "stored_messages": stored,
+        "coexistence_events_recorded": coexistence_events,
         "messages": [
             {
                 key: value

@@ -231,3 +231,15 @@ google_reviews_table = Table(
     Column("review_created_at", DateTime, nullable=True),
     Column("synced_at", DateTime, default=datetime.utcnow),
 )
+email_history_table = Table(
+    "email_history",
+    metadata,
+    Column("email_history_id", BigInteger, primary_key=True),
+    Column("sender_user_id", Integer, ForeignKey("users.user_id"), nullable=False),
+    Column("recipient_email", String(320), nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("description", Text, nullable=False),
+    Column("status", String(10), nullable=False),
+    Column("error_details", Text),
+    Column("sent_at", DateTime(timezone=True), nullable=False),
+)

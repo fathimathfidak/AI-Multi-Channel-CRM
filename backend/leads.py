@@ -1,8 +1,8 @@
 """Lead administration routes for the CRM backend."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -10,13 +10,20 @@ from sqlalchemy import delete, func, inspect, select, update
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from backend.auth import admin_user
+from backend.auth import (
+    ACTIVE_STATUS,
+    SALES_PERSON_USER_TYPE_ID,
+    admin_user,
+)
 from backend.database import (
     engine,
+    lead_assignments_table,
     leads_table,
     market_sources_table,
     priority_table,
+    users_table,
 )
+from backend.lead_filters import build_lead_filter_conditions
 from backend.lead_assignment import (
     LeadAssignmentError,
     assign_lead_and_notify,
@@ -616,11 +623,45 @@ def admin_leads(
     _user: dict[str, Any] = Depends(admin_user),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=50),
+    search: str | None = Query(None, max_length=200),
+    market_source_id: int | None = Query(None, ge=1),
+    priority_id: int | None = Query(None, ge=1),
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
+    assignment_status: Literal["assigned", "unassigned"] | None = Query(None),
+    salesperson_id: int | None = Query(None, ge=1),
 ) -> dict[str, Any]:
     """Return the latest leads for an authenticated administrator."""
+    if assignment_status == "unassigned" and salesperson_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="A salesperson cannot be selected for unassigned leads.",
+        )
+    filters = build_lead_filter_conditions(
+        search=search,
+        market_source_id=market_source_id,
+        priority_id=priority_id,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    active_assignment = select(lead_assignments_table.c.id).where(
+        lead_assignments_table.c.lead_id == leads_table.c.lead_id,
+        lead_assignments_table.c.unassigned_at.is_(None),
+    )
+    if salesperson_id is not None:
+        filters.append(
+            active_assignment.where(
+                lead_assignments_table.c.user_id == salesperson_id,
+            ).exists()
+        )
+    elif assignment_status == "assigned":
+        filters.append(active_assignment.exists())
+    elif assignment_status == "unassigned":
+        filters.append(~active_assignment.exists())
+
     count_statement = select(
         func.count(leads_table.c.lead_id),
-    ).select_from(leads_table)
+    ).select_from(leads_table).where(*filters)
     lead_columns = [
         leads_table.c.lead_id,
         leads_table.c.company,
@@ -659,6 +700,7 @@ def admin_leads(
                 leads_table.c.priority_id == priority_table.c.priority_id,
             )
         )
+        .where(*filters)
         .order_by(leads_table.c.created_at.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
@@ -708,7 +750,7 @@ def admin_leads(
 def admin_lead_options(
     _user: dict[str, Any] = Depends(admin_user),
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return the existing source and priority choices for lead forms."""
+    """Return existing lead filter and form choices."""
     with engine.connect() as connection:
         sources = connection.execute(
             select(market_sources_table).order_by(
@@ -718,9 +760,22 @@ def admin_lead_options(
         priorities = connection.execute(
             select(priority_table).order_by(priority_table.c.priority_id)
         ).mappings().all()
+        sales_persons = connection.execute(
+            select(
+                users_table.c.user_id,
+                users_table.c.first_name,
+                users_table.c.last_name,
+            )
+            .where(
+                users_table.c.user_type_id == SALES_PERSON_USER_TYPE_ID,
+                users_table.c.status == ACTIVE_STATUS,
+            )
+            .order_by(users_table.c.first_name, users_table.c.last_name)
+        ).mappings().all()
     return {
         "market_sources": [dict(row) for row in sources],
         "priorities": [dict(row) for row in priorities],
+        "sales_persons": [dict(row) for row in sales_persons],
     }
 
 

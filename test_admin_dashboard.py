@@ -195,3 +195,113 @@ def test_get_dashboard_data_returns_no_hot_lead_without_completed_sales(monkeypa
         "name": None,
         "completed_sales_count": 0,
     }
+
+
+def test_normalize_hot_lead_contract_for_missing_blank_and_valid_rows():
+    cases = (
+        (None, {"name": None, "completed_sales_count": 0}),
+        (
+            {"name": None, "completed_sales_count": 3},
+            {"name": None, "completed_sales_count": 0},
+        ),
+        (
+            {"name": "  ", "completed_sales_count": 3},
+            {"name": None, "completed_sales_count": 0},
+        ),
+        (
+            {"name": " Chris Green ", "completed_sales_count": 4},
+            {"name": "Chris Green", "completed_sales_count": 4},
+        ),
+    )
+
+    for row, expected in cases:
+        assert admin_dashboard._normalize_hot_lead(row) == expected
+
+
+def test_month_period_bounds_cover_leap_and_regular_months():
+    cases = [
+        (2024, 2, admin_dashboard.datetime(2024, 3, 1), 29),
+        (2023, 2, admin_dashboard.datetime(2023, 3, 1), 28),
+        (2024, 12, admin_dashboard.datetime(2025, 1, 1), 31),
+    ]
+
+    for year, month, expected_end, expected_days in cases:
+        start, end = admin_dashboard._period_bounds("month", month, year)
+
+        assert start == admin_dashboard.datetime(year, month, 1)
+        assert end == expected_end
+        assert (end - start).days == expected_days
+
+
+def test_month_analytics_share_selected_date_bounds(monkeypatch):
+    rows_by_query = {
+        "summary": [{}],
+        "sales_pipeline": [{
+            "total_leads": 0,
+            "draft_sales": 0,
+            "confirmed_sales": 0,
+            "completed_sales": 0,
+            "cancelled_sales": 0,
+        }],
+        "hot_lead": [],
+        "monthly_sales": [{"month_label": "29", "sales_count": 0, "revenue": 0}],
+        "leads_by_source": [],
+        "lead_conversion": [{}],
+        "sales_by_product": [],
+        "payment_status": [],
+        "recent_sales": [],
+        "recent_leads": [],
+    }
+    test_engine = FakeEngine(rows_by_query)
+    monkeypatch.setattr(admin_dashboard, "engine", test_engine)
+
+    dashboard = admin_dashboard.get_dashboard_data(period="month", month=2, year=2024)
+
+    expected_parameters = {
+        "start_date": admin_dashboard.datetime(2024, 2, 1),
+        "end_date": admin_dashboard.datetime(2024, 3, 1),
+    }
+    assert dashboard["period"]["start_date"] == "2024-02-01T00:00:00"
+    assert dashboard["period"]["end_date"] == "2024-03-01T00:00:00"
+
+    date_scoped_markers = (
+        "/* summary */",
+        "/* sales_pipeline */",
+        "/* hot_lead */",
+        "/* monthly_sales */",
+        "/* leads_by_source */",
+        "/* lead_conversion */",
+        "/* sales_by_product */",
+        "/* payment_status */",
+        "/* recent_sales */",
+        "/* recent_leads */",
+    )
+    for marker in date_scoped_markers:
+        query_index = next(
+            index
+            for index, query in enumerate(test_engine.connection.executed_queries)
+            if marker in query
+        )
+        assert test_engine.connection.executed_parameters[query_index] == expected_parameters
+
+    summary_query = next(
+        query for query in test_engine.connection.executed_queries
+        if "/* summary */" in query
+    )
+    assert "from public.users where user_type_id = 3 and created_at >= :start_date" in " ".join(
+        summary_query.split()
+    )
+    assert "from public.users where user_type_id = 2 and created_at >= :start_date" in " ".join(
+        summary_query.split()
+    )
+    assert "from public.products where created_at >= :start_date" in " ".join(
+        summary_query.split()
+    )
+
+    conversion_query = next(
+        query for query in test_engine.connection.executed_queries
+        if "/* lead_conversion */" in query
+    )
+    assert "la.assigned_at >= :start_date and la.assigned_at < :end_date" in " ".join(
+        conversion_query.split()
+    )

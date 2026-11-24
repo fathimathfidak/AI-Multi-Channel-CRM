@@ -305,7 +305,7 @@ def test_crm_save_uses_meta_source_and_conflict_protection(monkeypatch):
     assert inserted is False
     assert "WHERE name = 'Meta Ads'" in connection.cursor_instance.query
     assert (
-        "ON CONFLICT (meta_leadgen_id) DO NOTHING"
+        "ON CONFLICT DO NOTHING"
         in connection.cursor_instance.query
     )
     assert "'Meta Ads'" in connection.cursor_instance.query

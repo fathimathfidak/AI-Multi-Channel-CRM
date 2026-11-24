@@ -1,6 +1,6 @@
 """Role-scoped staff endpoints for Business Managers and Sales Persons."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import logging
 import os
@@ -15,7 +15,11 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.auth import admin_user, business_manager_user, sales_person_user
-from backend.config import whatsapp_graph_api_version
+from backend.config import (
+    whatsapp_coexistence_outbound_enabled,
+    whatsapp_embedded_signup_enabled,
+    whatsapp_graph_api_version,
+)
 from backend.database import (
     business_manager_assignments_table,
     engine,
@@ -25,12 +29,17 @@ from backend.database import (
     priority_table,
     users_table,
 )
+from backend.lead_filters import build_lead_filter_conditions
 from backend.whatsapp_provider import (
     PROVIDER_MESSAGE_ID_PATTERN,
     confirmed_provider_message_id,
     definite_provider_rejection,
 )
 from backend.whatsapp_followups import schedule_followup_cycle
+from backend.whatsapp_connections import (
+    connection_access_token,
+    connection_settings,
+)
 from backend.whatsapp_phone import canonicalize_phone
 
 
@@ -52,9 +61,11 @@ WHATSAPP_TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{\s*[^{}]+\s*\}\}")
 
 class WhatsAppReply(BaseModel):
     message: str = Field(min_length=1, max_length=4096)
+    connection_id: int | None = Field(default=None, ge=0)
 
 
 class WhatsAppTemplateReply(BaseModel):
+    connection_id: int | None = Field(default=None, ge=0)
     template_name: str = Field(
         min_length=1,
         max_length=256,
@@ -104,10 +115,35 @@ class ManualSendAttemptReconciliation(BaseModel):
         return self
 
 
-def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int):
+def _manual_message_identity(
+    connection: Any,
+    lead_id: int,
+    salesperson_id: int,
+    *,
+    connection_id: int | None = None,
+    legacy_connection: bool = False,
+):
+    connection_filter = ""
+    parameters = {
+        "lead_id": lead_id,
+        "sales_person_id": salesperson_id,
+    }
+    if connection_id is not None:
+        if not whatsapp_embedded_signup_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail="WhatsApp multi-connection routing is not enabled",
+            )
+        if connection_id == 0 or legacy_connection:
+            connection_filter = "AND message.whatsapp_connection_id IS NULL"
+        else:
+            connection_filter = (
+                "AND message.whatsapp_connection_id = :connection_id"
+            )
+            parameters["connection_id"] = connection_id
     return connection.execute(
         text(
-            """
+            f"""
             SELECT lead.phone,
                    lead.canonical_phone,
                    EXISTS (
@@ -135,6 +171,7 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
                 WHERE message.lead_id = lead.lead_id
                   AND message.direction = 'inbound'
                   AND message.signature_verified IS TRUE
+                  {connection_filter}
                   AND regexp_replace(
                       message.sender_e164, '[^0-9]', '', 'g'
                   ) = regexp_replace(
@@ -152,7 +189,7 @@ def _manual_message_identity(connection: Any, lead_id: int, salesperson_id: int)
             FOR UPDATE OF assignment, lead
             """
         ),
-        {"lead_id": lead_id, "sales_person_id": salesperson_id},
+        parameters,
     ).mappings().first()
 
 
@@ -200,7 +237,40 @@ def _redact_consent_token_link(message: str) -> str:
     return CONSENT_TOKEN_LINK_PATTERN.sub(r"\1[redacted]", message)
 
 
-def _whatsapp_api_settings(*, require_waba: bool = False) -> tuple[str, str, str]:
+def _require_coexistence_outbound_enabled(
+    connection_id: int | None,
+) -> None:
+    if connection_id is None or connection_id == 0:
+        return
+    try:
+        if not whatsapp_embedded_signup_enabled():
+            return
+        connection = connection_settings(connection_id)
+        if (
+            connection["connection_type"] == "coexistence"
+            and not whatsapp_coexistence_outbound_enabled()
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Manual sending from WhatsApp coexistence connections "
+                    "is disabled"
+                ),
+            )
+    except (LookupError, RuntimeError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="The selected WhatsApp connection is unavailable",
+        ) from error
+
+
+def _whatsapp_api_settings(
+    *,
+    require_waba: bool = False,
+    connection_id: int | None = None,
+) -> tuple[str, str, str]:
+    if connection_id == 0:
+        connection_id = None
     try:
         api_version = whatsapp_graph_api_version()
     except RuntimeError as error:
@@ -208,6 +278,35 @@ def _whatsapp_api_settings(*, require_waba: bool = False) -> tuple[str, str, str
             status_code=503,
             detail="WhatsApp Graph API version is not configured correctly",
         ) from error
+
+    if connection_id is not None:
+        if not whatsapp_embedded_signup_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail="WhatsApp multi-connection routing is not enabled",
+            )
+        try:
+            connection = connection_settings(connection_id)
+            access_token = connection_access_token(connection_id)
+        except (LookupError, ValueError, RuntimeError) as error:
+            raise HTTPException(
+                status_code=503,
+                detail="The selected WhatsApp connection is unavailable",
+            ) from error
+        if connection["status"] != "active":
+            raise HTTPException(
+                status_code=503,
+                detail="The selected WhatsApp connection is not active",
+            )
+        return (
+            api_version,
+            access_token,
+            (
+                connection["whatsapp_business_account_id"]
+                if require_waba
+                else connection["phone_number_id"]
+            ),
+        )
 
     access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
     phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
@@ -227,10 +326,20 @@ def _whatsapp_api_settings(*, require_waba: bool = False) -> tuple[str, str, str
     return api_version, access_token, phone_number_id
 
 
-def _approved_whatsapp_templates() -> list[dict[str, Any]]:
-    api_version, access_token, business_account_id = _whatsapp_api_settings(
-        require_waba=True
-    )
+def _approved_whatsapp_templates(
+    connection_id: int | None = None,
+) -> list[dict[str, Any]]:
+    if connection_id is None:
+        api_version, access_token, business_account_id = (
+            _whatsapp_api_settings(require_waba=True)
+        )
+    else:
+        api_version, access_token, business_account_id = (
+            _whatsapp_api_settings(
+                require_waba=True,
+                connection_id=connection_id,
+            )
+        )
     url = (
         f"https://graph.facebook.com/{api_version}/"
         f"{business_account_id}/message_templates"
@@ -520,9 +629,13 @@ def _begin_manual_send_attempt(
     template_name: str | None = None,
     template_language: str | None = None,
     template_components: list[dict[str, Any]] | None = None,
+    connection_id: int | None = None,
 ) -> tuple[UUID, str]:
     attempt_id = uuid4()
     stored_message = _redact_consent_token_link(message)
+    stored_connection_id = (
+        connection_id if connection_id is not None and connection_id > 0 else None
+    )
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -539,6 +652,7 @@ def _begin_manual_send_attempt(
             connection,
             lead_id,
             sales_person_id,
+            connection_id=connection_id,
         )
         if lead is None:
             raise HTTPException(status_code=404, detail="Lead not assigned")
@@ -609,37 +723,51 @@ def _begin_manual_send_attempt(
                     "no approved template is configured"
                 ),
             )
+        connection_column = (
+            ", whatsapp_connection_id"
+            if stored_connection_id is not None
+            else ""
+        )
+        connection_value = (
+            ", :connection_id"
+            if stored_connection_id is not None
+            else ""
+        )
+        attempt_parameters = {
+            "attempt_id": attempt_id,
+            "lead_id": lead_id,
+            "sales_person_id": sales_person_id,
+            "phone_e164": canonical_phone,
+            "recipient_phone": recipient_phone,
+            "message_text": stored_message,
+            "message_type": message_type,
+            "template_name": template_name,
+            "template_language": template_language,
+            "template_components": (
+                json.dumps(template_components)
+                if template_components is not None
+                else None
+            ),
+        }
+        if stored_connection_id is not None:
+            attempt_parameters["connection_id"] = stored_connection_id
         connection.execute(
             text(
-                """
+                f"""
                 INSERT INTO public.whatsapp_manual_send_attempts
                     (attempt_id, lead_id, sales_person_id, phone_e164,
                      recipient_phone, message_text, message_type,
                      template_name, template_language, template_components,
-                     status)
+                     status{connection_column})
                 VALUES
                     (:attempt_id, :lead_id, :sales_person_id, :phone_e164,
                      :recipient_phone, :message_text, :message_type,
                      :template_name, :template_language,
-                     CAST(:template_components AS JSONB), 'processing')
+                     CAST(:template_components AS JSONB), 'processing'
+                     {connection_value})
                 """
             ),
-            {
-                "attempt_id": attempt_id,
-                "lead_id": lead_id,
-                "sales_person_id": sales_person_id,
-                "phone_e164": canonical_phone,
-                "recipient_phone": recipient_phone,
-                "message_text": stored_message,
-                "message_type": message_type,
-                "template_name": template_name,
-                "template_language": template_language,
-                "template_components": (
-                    json.dumps(template_components)
-                    if template_components is not None
-                    else None
-                ),
-            },
+            attempt_parameters,
         )
     return attempt_id, recipient_phone
 
@@ -677,11 +805,17 @@ def _record_manual_send_outcome(
             ),
             {"lead_id": lead_id},
         )
+        connection_column = (
+            "whatsapp_connection_id"
+            if whatsapp_embedded_signup_enabled()
+            else "NULL::BIGINT AS whatsapp_connection_id"
+        )
         attempt = connection.execute(
             text(
-                """
+                f"""
                 SELECT lead_id, sales_person_id, phone_e164, message_text,
-                      status, provider_message_id, history_recorded_at
+                      status, provider_message_id, history_recorded_at,
+                      {connection_column}
                 FROM public.whatsapp_manual_send_attempts
                 WHERE attempt_id = :attempt_id
                 FOR UPDATE
@@ -780,25 +914,35 @@ def _record_manual_send_outcome(
             },
         )
         if attempt["history_recorded_at"] is None:
+            history_parameters = {
+                "message": (
+                    f"{OUTGOING_MESSAGE_MARKER}{attempt['message_text']}"
+                ),
+                "message_datetime": accepted_at.replace(tzinfo=None),
+                "lead_id": attempt["lead_id"],
+                "sales_person_id": attempt["sales_person_id"],
+            }
+            if whatsapp_embedded_signup_enabled():
+                history_columns = ", whatsapp_connection_id"
+                history_value = ", :connection_id"
+                history_parameters["connection_id"] = (
+                    attempt.get("whatsapp_connection_id")
+                )
+            else:
+                history_columns = ""
+                history_value = ""
             connection.execute(
                 text(
-                    """
+                    f"""
                     INSERT INTO public.lead_messages
                         (messages, message_datetime, message_lead_id,
-                         message_sales_person_id)
+                         message_sales_person_id{history_columns})
                     VALUES
                         (:message, :message_datetime, :lead_id,
-                         :sales_person_id)
+                         :sales_person_id{history_value})
                     """
                 ),
-                {
-                    "message": (
-                        f"{OUTGOING_MESSAGE_MARKER}{attempt['message_text']}"
-                    ),
-                    "message_datetime": accepted_at.replace(tzinfo=None),
-                    "lead_id": attempt["lead_id"],
-                    "sales_person_id": attempt["sales_person_id"],
-                },
+                history_parameters,
             )
             connection.execute(
                 text(
@@ -817,6 +961,7 @@ def _record_manual_send_outcome(
             sales_person_id=attempt["sales_person_id"],
             trigger_message_id=provider_message_id,
             accepted_at=accepted_at,
+            connection_id=attempt.get("whatsapp_connection_id"),
         )
 
     return True, follow_up_scheduled
@@ -935,12 +1080,49 @@ def sales_person_me(
     return {"user": _person_response(user)}
 
 
+@router.get("/sales-person/lead-options")
+def sales_person_lead_options(
+    _user: dict[str, Any] = Depends(sales_person_user),
+) -> dict[str, list[dict[str, Any]]]:
+    """Return source and priority choices for a salesperson's lead filters."""
+    with engine.connect() as connection:
+        sources = connection.execute(
+            select(market_sources_table).order_by(
+                market_sources_table.c.market_source_id,
+            )
+        ).mappings().all()
+        priorities = connection.execute(
+            select(priority_table).order_by(priority_table.c.priority_id)
+        ).mappings().all()
+    return {
+        "market_sources": [dict(row) for row in sources],
+        "priorities": [dict(row) for row in priorities],
+    }
+
+
 @router.get("/sales-person/leads")
 def sales_person_leads(
     user: dict[str, Any] = Depends(sales_person_user),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=50),
+    search: str | None = Query(None, max_length=200),
+    market_source_id: int | None = Query(None, ge=1),
+    priority_id: int | None = Query(None, ge=1),
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
 ) -> dict[str, Any]:
+    filters = build_lead_filter_conditions(
+        search=search,
+        market_source_id=market_source_id,
+        priority_id=priority_id,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    assignment_filters = [
+        lead_assignments_table.c.user_id == user["user_id"],
+        lead_assignments_table.c.unassigned_at.is_(None),
+        *filters,
+    ]
     statement = (
         select(
             leads_table.c.lead_id,
@@ -974,10 +1156,7 @@ def sales_person_leads(
                 leads_table.c.priority_id == priority_table.c.priority_id,
             )
         )
-        .where(
-            lead_assignments_table.c.user_id == user["user_id"],
-            lead_assignments_table.c.unassigned_at.is_(None),
-        )
+        .where(*assignment_filters)
         .distinct()
         .order_by(leads_table.c.created_at.desc())
         .offset((page - 1) * page_size)
@@ -991,10 +1170,7 @@ def sales_person_leads(
                 lead_assignments_table.c.lead_id == leads_table.c.lead_id,
             )
         )
-        .where(
-            lead_assignments_table.c.user_id == user["user_id"],
-            lead_assignments_table.c.unassigned_at.is_(None),
-        )
+        .where(*assignment_filters)
     )
     with engine.connect() as connection:
         total_count = int(connection.execute(count_statement).scalar_one())
@@ -1021,10 +1197,23 @@ def sales_person_leads(
 @router.get("/sales-person/leads/{lead_id}/messages")
 def sales_person_lead_messages(
     lead_id: int,
+    connection_id: int | None = Query(default=None, ge=0),
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, list[dict[str, Any]]]:
+    if connection_id is not None and not whatsapp_embedded_signup_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp multi-connection routing is not enabled",
+        )
+    connection_filter = ""
+    if connection_id is not None:
+        connection_filter = (
+            "AND lead_messages.whatsapp_connection_id IS NULL"
+            if connection_id == 0
+            else "AND lead_messages.whatsapp_connection_id = :connection_id"
+        )
     statement = text(
-        """
+        f"""
         SELECT lead_messages.messages, lead_messages.message_datetime
         FROM public.lead_assignments AS assignment
         JOIN public.leads AS lead
@@ -1034,14 +1223,21 @@ def sales_person_lead_messages(
         WHERE assignment.lead_id = :lead_id
             AND assignment.user_id = :sales_person_id
             AND assignment.unassigned_at IS NULL
+            {connection_filter}
         ORDER BY lead_messages.message_datetime ASC,
                  lead_messages."message_ID" ASC
         """
     )
+    parameters = {
+        "lead_id": lead_id,
+        "sales_person_id": user["user_id"],
+    }
+    if connection_id is not None and connection_id > 0:
+        parameters["connection_id"] = connection_id
     with engine.connect() as connection:
         rows = connection.execute(
             statement,
-            {"lead_id": lead_id, "sales_person_id": user["user_id"]},
+            parameters,
         ).mappings().all()
     if not rows:
         raise HTTPException(status_code=404, detail="Lead not assigned")
@@ -1067,9 +1263,69 @@ def sales_person_lead_messages(
     }
 
 
+@router.get("/sales-person/leads/{lead_id}/whatsapp-conversations")
+def sales_person_lead_whatsapp_conversations(
+    lead_id: int,
+    user: dict[str, Any] = Depends(sales_person_user),
+) -> dict[str, list[dict[str, Any]]]:
+    if not whatsapp_embedded_signup_enabled():
+        return {
+            "conversations": [
+                {
+                    "connection_id": None,
+                    "display_phone_number": None,
+                    "label": "Configured WhatsApp number",
+                    "latest_message_at": None,
+                }
+            ]
+        }
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                SELECT lead_messages.whatsapp_connection_id AS connection_id,
+                       whatsapp_connection.display_phone_number,
+                       MAX(lead_messages.message_datetime) AS latest_message_at
+                FROM public.lead_assignments AS assignment
+                LEFT JOIN public.lead_messages AS lead_messages
+                  ON lead_messages.message_lead_id = assignment.lead_id
+                LEFT JOIN public.whatsapp_connections AS whatsapp_connection
+                  ON whatsapp_connection.connection_id =
+                     lead_messages.whatsapp_connection_id
+                WHERE assignment.lead_id = :lead_id
+                  AND assignment.user_id = :sales_person_id
+                  AND assignment.unassigned_at IS NULL
+                GROUP BY lead_messages.whatsapp_connection_id,
+                         whatsapp_connection.display_phone_number
+                ORDER BY latest_message_at DESC NULLS LAST,
+                         lead_messages.whatsapp_connection_id
+                """
+            ),
+            {"lead_id": lead_id, "sales_person_id": user["user_id"]},
+        ).mappings().all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Lead not assigned")
+    return {
+        "conversations": [
+            {
+                "connection_id": row["connection_id"],
+                "display_phone_number": row["display_phone_number"],
+                "label": (
+                    row["display_phone_number"]
+                    or "Legacy WhatsApp conversation"
+                ),
+                "latest_message_at": row["latest_message_at"],
+            }
+            for row in rows
+        ]
+    }
+
+
 @router.get("/sales-person/leads/{lead_id}/message-window")
 def sales_person_lead_message_window(
     lead_id: int,
+    connection_id: int | None = Query(default=None, ge=0),
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, bool]:
     with engine.connect() as connection:
@@ -1077,6 +1333,7 @@ def sales_person_lead_message_window(
             connection,
             lead_id,
             int(user["user_id"]),
+            connection_id=connection_id,
         )
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not assigned")
@@ -1090,6 +1347,7 @@ def sales_person_lead_message_window(
 @router.get("/sales-person/leads/{lead_id}/whatsapp-templates")
 def sales_person_lead_whatsapp_templates(
     lead_id: int,
+    connection_id: int | None = Query(default=None, ge=0),
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, Any]:
     with engine.connect() as connection:
@@ -1097,6 +1355,7 @@ def sales_person_lead_whatsapp_templates(
             connection,
             lead_id,
             int(user["user_id"]),
+            connection_id=connection_id,
         )
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not assigned")
@@ -1111,7 +1370,11 @@ def sales_person_lead_whatsapp_templates(
             detail="A verified customer message is required before sending",
         )
     return {
-        "templates": _approved_whatsapp_templates(),
+        "templates": (
+            _approved_whatsapp_templates()
+            if connection_id is None or connection_id == 0
+            else _approved_whatsapp_templates(connection_id)
+        ),
         "service_window_open": bool(lead["service_window_open"]),
     }
 
@@ -1270,12 +1533,19 @@ def send_sales_person_lead_message(
     if not message:
         raise HTTPException(status_code=422, detail="Message cannot be blank")
 
-    api_version, access_token, phone_number_id = _whatsapp_api_settings()
+    _require_coexistence_outbound_enabled(reply.connection_id)
+    if reply.connection_id is None:
+        api_version, access_token, phone_number_id = _whatsapp_api_settings()
+    else:
+        api_version, access_token, phone_number_id = _whatsapp_api_settings(
+            connection_id=reply.connection_id,
+        )
 
     attempt_id, phone = _begin_manual_send_attempt(
         lead_id=lead_id,
         sales_person_id=int(user["user_id"]),
         message=message,
+        connection_id=reply.connection_id,
     )
     return _send_manual_whatsapp_payload(
         lead_id=lead_id,
@@ -1298,12 +1568,19 @@ def send_sales_person_lead_template(
     reply: WhatsAppTemplateReply,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, Any]:
-    api_version, access_token, phone_number_id = _whatsapp_api_settings()
+    _require_coexistence_outbound_enabled(reply.connection_id)
+    if reply.connection_id is None:
+        api_version, access_token, phone_number_id = _whatsapp_api_settings()
+    else:
+        api_version, access_token, phone_number_id = _whatsapp_api_settings(
+            connection_id=reply.connection_id,
+        )
     with engine.connect() as connection:
         lead = _manual_message_identity(
             connection,
             lead_id,
             int(user["user_id"]),
+            connection_id=reply.connection_id,
         )
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not assigned")
@@ -1318,7 +1595,11 @@ def send_sales_person_lead_template(
             detail="A verified customer message is required before sending",
         )
 
-    templates = _approved_whatsapp_templates()
+    templates = (
+        _approved_whatsapp_templates()
+        if reply.connection_id is None or reply.connection_id == 0
+        else _approved_whatsapp_templates(reply.connection_id)
+    )
     template = next(
         (
             item
@@ -1349,6 +1630,7 @@ def send_sales_person_lead_template(
         template_name=reply.template_name,
         template_language=reply.template_language,
         template_components=components,
+        connection_id=reply.connection_id,
     )
     return _send_manual_whatsapp_payload(
         lead_id=lead_id,

@@ -23,13 +23,14 @@ Set these server-side values before starting the backend:
 
 Instagram webhook POST notifications must include Meta's
 `X-Hub-Signature-256` header. The backend validates its SHA-256 HMAC against
-the exact raw request body using this Instagram app's
-`INSTAGRAM_APP_SECRET` before parsing or processing events. Requests fail
-closed if it is missing or the signature is invalid. The shared
-`META_WEBHOOK_VERIFY_TOKEN` remains the separate value used only for the GET
-subscription verification challenge. `META_APP_ID` and `META_APP_SECRET`
-remain unchanged for Facebook, WhatsApp Embedded Signup, and the legacy shared
-webhook path.
+the exact raw request body using `META_APP_SECRET`, the App Secret belonging
+to the parent Meta app where the webhook subscription is configured. This is
+separate from `INSTAGRAM_APP_SECRET`, which is used with
+`INSTAGRAM_APP_ID` for Instagram Business Login OAuth. Requests fail closed
+if the signature is missing or invalid. `META_WEBHOOK_VERIFY_TOKEN` remains
+the separate value used only for the GET subscription verification
+challenge. Only `instagram` object notifications with the `comments` field
+are processed; messaging and other webhook fields are ignored.
 
 Generate an encryption key in a trusted environment and transfer it to the backend secret store; do not commit it:
 

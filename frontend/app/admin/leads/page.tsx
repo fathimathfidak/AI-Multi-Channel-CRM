@@ -42,6 +42,37 @@ type LeadsResponse = {
 };
 
 type LookupOption = { id: number; name: string };
+type SalesPersonOption = {
+  user_id: number;
+  first_name: string;
+  last_name: string | null;
+};
+
+function buildAdminLeadsQuery(
+  page: number,
+  search: string,
+  marketSourceId: string,
+  priorityId: string,
+  fromDate: string,
+  toDate: string,
+  assignmentFilter: string,
+) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  if (search) params.set("search", search);
+  if (marketSourceId) params.set("market_source_id", marketSourceId);
+  if (priorityId) params.set("priority_id", priorityId);
+  if (fromDate) params.set("from_date", fromDate);
+  if (toDate) params.set("to_date", toDate);
+  if (assignmentFilter === "assigned" || assignmentFilter === "unassigned") {
+    params.set("assignment_status", assignmentFilter);
+  } else if (assignmentFilter.startsWith("salesperson:")) {
+    params.set("salesperson_id", assignmentFilter.slice("salesperson:".length));
+  }
+  return params.toString();
+}
 
 type EditValues = {
   lead_id: number;
@@ -80,17 +111,32 @@ export default function AdminLeads() {
   const router = useRouter();
   const [result, setResult] = useState<LeadsResponse | null>(null);
   const [page, setPage] = useState(1);
+  const [searchInput, setSearchInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [marketSourceId, setMarketSourceId] = useState("");
+  const [priorityId, setPriorityId] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [assignmentFilter, setAssignmentFilter] = useState("all");
   const [error, setError] = useState("");
+  const [filterOptionsError, setFilterOptionsError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [editingLead, setEditingLead] = useState<EditValues | null>(null);
   const [createValues, setCreateValues] = useState<CreateValues | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [marketSources, setMarketSources] = useState<LookupOption[]>([]);
   const [priorities, setPriorities] = useState<LookupOption[]>([]);
+  const [salesPersons, setSalesPersons] = useState<SalesPersonOption[]>([]);
   const [saveError, setSaveError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [successMessage, setSuccessMessage] = useState("");
+  const hasOpenLeadForm = editingLead !== null || createValues !== null;
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setSearch(searchInput.trim()), 300);
+    return () => window.clearTimeout(timeout);
+  }, [searchInput]);
 
   useEffect(() => {
     if (!["Lead updated successfully.", "Lead created successfully."].includes(successMessage)) return;
@@ -107,18 +153,23 @@ export default function AdminLeads() {
 
     let cancelled = false;
     setIsLoading(true);
-    Promise.all([
-      fetch(`${apiUrl}/admin/leads?page=${page}&page_size=${pageSize}`, { headers: { Authorization: `Bearer ${token}` } }),
-      fetch(`${apiUrl}/admin/lead-options`, { headers: { Authorization: `Bearer ${token}` } }),
-    ])
-      .then(async ([leadsResponse, optionsResponse]) => {
-        if (!leadsResponse.ok || !optionsResponse.ok) throw new Error("Unable to load leads");
+    const query = buildAdminLeadsQuery(
+      page,
+      search,
+      marketSourceId,
+      priorityId,
+      fromDate,
+      toDate,
+      assignmentFilter,
+    );
+    fetch(`${apiUrl}/admin/leads?${query}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (leadsResponse) => {
+        if (!leadsResponse.ok) throw new Error("Unable to load leads");
         const leadsResult = await leadsResponse.json();
-        const optionsResult = await optionsResponse.json();
         if (!cancelled) {
           setResult(leadsResult);
-          setMarketSources(optionsResult.market_sources.map((item: { market_source_id: number; name: string }) => ({ id: item.market_source_id, name: item.name })));
-          setPriorities(optionsResult.priorities.map((item: { priority_id: number; name: string }) => ({ id: item.priority_id, name: item.name })));
           setError("");
         }
       })
@@ -134,7 +185,142 @@ export default function AdminLeads() {
     return () => {
       cancelled = true;
     };
-  }, [page, refreshKey, router]);
+  }, [
+    assignmentFilter,
+    fromDate,
+    marketSourceId,
+    page,
+    priorityId,
+    refreshKey,
+    router,
+    search,
+    toDate,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const token = sessionStorage.getItem("access_token");
+    if (!token) {
+      router.replace("/");
+      return;
+    }
+
+    fetch(`${apiUrl}/admin/lead-options`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Unable to load lead filter options");
+        return response.json();
+      })
+      .then((optionsResult) => {
+        if (cancelled) return;
+        setMarketSources(optionsResult.market_sources.map(
+          (item: { market_source_id: number; name: string }) => ({
+            id: item.market_source_id,
+            name: item.name,
+          }),
+        ));
+        setPriorities(optionsResult.priorities.map(
+          (item: { priority_id: number; name: string }) => ({
+            id: item.priority_id,
+            name: item.name,
+          }),
+        ));
+        setSalesPersons(optionsResult.sales_persons);
+        setFilterOptionsError("");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFilterOptionsError("Lead filter options could not be loaded.");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let requestInFlight = false;
+
+    const refreshLeads = async () => {
+      if (
+        cancelled
+        || requestInFlight
+        || hasOpenLeadForm
+        || document.visibilityState !== "visible"
+      ) return;
+      requestInFlight = true;
+      try {
+        const token = sessionStorage.getItem("access_token");
+        if (!token) {
+          router.replace("/");
+          return;
+        }
+        const query = buildAdminLeadsQuery(
+          page,
+          search,
+          marketSourceId,
+          priorityId,
+          fromDate,
+          toDate,
+          assignmentFilter,
+        );
+        const response = await fetch(`${apiUrl}/admin/leads?${query}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok) throw new Error("Unable to refresh leads");
+        const updatedResult = (await response.json()) as LeadsResponse;
+        if (!cancelled) {
+          setResult(updatedResult);
+          setError("");
+        }
+      } catch {
+        if (!cancelled) setError("The leads could not be refreshed. Please try again.");
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const refreshInterval = window.setInterval(() => {
+      void refreshLeads();
+    }, 5000);
+    const refreshOnFocus = () => void refreshLeads();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void refreshLeads();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(refreshInterval);
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [
+    assignmentFilter,
+    fromDate,
+    hasOpenLeadForm,
+    marketSourceId,
+    page,
+    priorityId,
+    router,
+    search,
+    toDate,
+  ]);
+
+  function clearFilters() {
+    setSearchInput("");
+    setSearch("");
+    setMarketSourceId("");
+    setPriorityId("");
+    setFromDate("");
+    setToDate("");
+    setAssignmentFilter("all");
+    setPage(1);
+  }
 
   function openEditor(lead: Lead) {
     setSaveError("");
@@ -306,6 +492,14 @@ export default function AdminLeads() {
   if (isLoading && !result) return <main className="loading-screen">Loading leads...</main>;
   const firstLead = result && result.total_count > 0 ? (result.current_page - 1) * result.page_size + 1 : 0;
   const lastLead = result ? Math.min(result.current_page * result.page_size, result.total_count) : 0;
+  const hasActiveFilters = Boolean(
+    searchInput.trim()
+    || marketSourceId
+    || priorityId
+    || fromDate
+    || toDate
+    || assignmentFilter !== "all",
+  );
 
   return (
     <>
@@ -321,7 +515,108 @@ export default function AdminLeads() {
           </div>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
+        {filterOptionsError && <p className="form-error" role="alert">{filterOptionsError}</p>}
         {successMessage && <p className="success-message" role="status">{successMessage}</p>}
+        <div className="lead-filter-panel" aria-label="Filter leads">
+          <label className="lead-filter-search">
+            Search leads
+            <input
+              type="search"
+              value={searchInput}
+              placeholder="Name, phone, email, or company"
+              onChange={(event) => {
+                setSearchInput(event.target.value);
+                setPage(1);
+              }}
+            />
+          </label>
+          <label>
+            Lead source
+            <select
+              value={marketSourceId}
+              onChange={(event) => {
+                setMarketSourceId(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">All sources</option>
+              {marketSources.map((source) => (
+                <option key={source.id} value={source.id}>{source.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Priority
+            <select
+              value={priorityId}
+              onChange={(event) => {
+                setPriorityId(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">All priorities</option>
+              {priorities.map((priority) => (
+                <option key={priority.id} value={priority.id}>{priority.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            From date
+            <input
+              type="date"
+              value={fromDate}
+              max={toDate || undefined}
+              onChange={(event) => {
+                setFromDate(event.target.value);
+                setPage(1);
+              }}
+            />
+          </label>
+          <label>
+            To date
+            <input
+              type="date"
+              value={toDate}
+              min={fromDate || undefined}
+              onChange={(event) => {
+                setToDate(event.target.value);
+                setPage(1);
+              }}
+            />
+          </label>
+          <label>
+            Assignment
+            <select
+              value={assignmentFilter}
+              onChange={(event) => {
+                setAssignmentFilter(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="all">All assignments</option>
+              <option value="assigned">Assigned</option>
+              <option value="unassigned">Unassigned</option>
+              {salesPersons.length > 0 && (
+                <optgroup label="Assigned salesperson">
+                  {salesPersons.map((person) => (
+                    <option key={person.user_id} value={`salesperson:${person.user_id}`}>
+                      {[person.first_name, person.last_name].filter(Boolean).join(" ")
+                        || `Salesperson ${person.user_id}`}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </label>
+          <button
+            className="lead-filter-reset"
+            type="button"
+            onClick={clearFilters}
+            disabled={!hasActiveFilters}
+          >
+            Clear filters
+          </button>
+        </div>
         <div className="leads-table-wrap">
           <table className="leads-table">
             <thead>

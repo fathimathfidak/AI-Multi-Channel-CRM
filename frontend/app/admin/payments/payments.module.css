@@ -1,0 +1,228 @@
+.page {
+  box-sizing: border-box;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  flex-direction: column;
+}
+
+.summaryGrid {
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.tableCard {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tableViewport {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  height: clamp(220px, 38vh, 420px);
+  flex: 0 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.tableViewport table {
+  width: max-content;
+  min-width: 1680px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.tableViewport th,
+.tableViewport td {
+  white-space: nowrap;
+  padding: 0.85rem 1.125rem;
+  vertical-align: middle;
+  text-align: left;
+}
+
+.tableViewport th:nth-child(1),
+.tableViewport td:nth-child(1) {
+  min-width: 120px;
+}
+
+.tableViewport th:nth-child(2),
+.tableViewport td:nth-child(2) {
+  min-width: 100px;
+}
+
+.tableViewport th:nth-child(3),
+.tableViewport td:nth-child(3) {
+  min-width: 220px;
+}
+
+.tableViewport th:nth-child(4),
+.tableViewport td:nth-child(4) {
+  min-width: 170px;
+}
+
+.tableViewport th:nth-child(5),
+.tableViewport td:nth-child(5) {
+  min-width: 160px;
+}
+
+.tableViewport th:nth-child(6),
+.tableViewport td:nth-child(6),
+.tableViewport th:nth-child(7),
+.tableViewport td:nth-child(7),
+.tableViewport th:nth-child(8),
+.tableViewport td:nth-child(8) {
+  min-width: 150px;
+}
+
+.tableViewport th:nth-child(9),
+.tableViewport td:nth-child(9) {
+  min-width: 180px;
+}
+
+.tableViewport th:nth-child(10),
+.tableViewport td:nth-child(10) {
+  min-width: 180px;
+}
+
+.tableViewport th:nth-child(11),
+.tableViewport td:nth-child(11) {
+  min-width: 140px;
+}
+
+.tableViewport th {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  background: var(--dashboard-card, #fff);
+}
+
+.filterBar {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-bottom: 1.1rem;
+  padding: 1rem;
+  border: 1px solid var(--dashboard-border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.filterBar label {
+  display: grid;
+  gap: 0.4rem;
+  color: var(--dashboard-muted);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.filterBar input,
+.filterBar select {
+  min-width: 0;
+  min-height: 2.55rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--dashboard-border);
+  border-radius: 10px;
+  outline: none;
+  background: #fff;
+  color: var(--dashboard-text);
+  font: inherit;
+  font-size: 0.82rem;
+}
+
+.filterBar input:focus-visible,
+.filterBar select:focus-visible {
+  outline: 3px solid rgba(44, 122, 91, 0.2);
+  outline-offset: 2px;
+}
+
+.search {
+  grid-column: span 2;
+}
+
+.filterBar label:nth-of-type(2),
+.filterBar label:nth-of-type(3),
+.filterBar label:nth-of-type(4),
+.filterBar label:nth-of-type(5) {
+  grid-column: span 2;
+}
+
+.clearButton {
+  grid-column: span 2;
+  justify-self: start;
+  align-self: end;
+  min-height: 2.55rem;
+  padding: 0.6rem 1rem;
+  font-size: 0.78rem;
+}
+
+@media (max-width: 1000px) {
+  .filterBar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .search {
+    grid-column: 1 / -1;
+  }
+
+  .filterBar label:nth-of-type(2),
+  .filterBar label:nth-of-type(4) {
+    grid-column: 1;
+  }
+
+  .filterBar label:nth-of-type(3),
+  .filterBar label:nth-of-type(5) {
+    grid-column: 2;
+  }
+
+  .clearButton {
+    grid-column: 2;
+  }
+}
+
+@media (max-width: 760px) {
+  .page {
+    height: auto;
+    min-height: 100vh;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .tableCard {
+    flex: 0 0 auto;
+  }
+
+  .tableViewport {
+    height: min(42vh, 360px);
+    min-height: 220px;
+    max-height: 360px;
+    flex: none;
+  }
+
+  .filterBar {
+    grid-template-columns: 1fr;
+  }
+
+  .search,
+  .filterBar label:nth-of-type(2),
+  .filterBar label:nth-of-type(3),
+  .filterBar label:nth-of-type(4),
+  .filterBar label:nth-of-type(5),
+  .clearButton {
+    grid-column: auto;
+  }
+
+  .clearButton {
+    justify-self: stretch;
+  }
+}

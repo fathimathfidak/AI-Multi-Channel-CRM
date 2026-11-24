@@ -269,6 +269,48 @@ def whatsapp_app_secret() -> str:
     return _required_setting("WHATSAPP_APP_SECRET")
 
 
+def whatsapp_token_encryption_key() -> str:
+    return _required_setting("WHATSAPP_TOKEN_ENCRYPTION_KEY")
+
+
+def whatsapp_embedded_signup_enabled() -> bool:
+    return _boolean_setting("WHATSAPP_EMBEDDED_SIGNUP_ENABLED", default=False)
+
+
+def whatsapp_coexistence_sync_enabled() -> bool:
+    return _boolean_setting("WHATSAPP_COEXISTENCE_SYNC_ENABLED", default=False)
+
+
+def whatsapp_coexistence_outbound_enabled() -> bool:
+    return _boolean_setting(
+        "WHATSAPP_COEXISTENCE_OUTBOUND_ENABLED",
+        default=False,
+    )
+
+
+def whatsapp_embedded_signup_config_id() -> str | None:
+    value = os.getenv("WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID", "").strip()
+    return value or None
+
+
+def whatsapp_expected_coexistence_phone() -> str:
+    value = os.getenv("WHATSAPP_COEXISTENCE_EXPECTED_PHONE", "").strip()
+    if not re.fullmatch(r"\+[1-9][0-9]{1,14}", value, re.ASCII):
+        raise RuntimeError(
+            "WHATSAPP_COEXISTENCE_EXPECTED_PHONE must be a valid E.164 number"
+        )
+    return value
+
+
+def whatsapp_embedded_signup_graph_api_version() -> str:
+    version = os.getenv("WHATSAPP_EMBEDDED_SIGNUP_GRAPH_API_VERSION", "v27.0")
+    if not re.fullmatch(r"v\d+\.\d+", version):
+        raise RuntimeError(
+            "WHATSAPP_EMBEDDED_SIGNUP_GRAPH_API_VERSION must look like v27.0"
+        )
+    return version
+
+
 def whatsapp_webhook_verify_token() -> str | None:
     """Return the WhatsApp token, falling back to the shared Meta token."""
     return (

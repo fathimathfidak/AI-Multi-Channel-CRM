@@ -21,7 +21,7 @@ import backend.whatsapp_webhook as whatsapp_webhook
 TEST_DSN = os.getenv("WHATSAPP_FOLLOWUPS_TEST_DSN")
 TEST_APP_SECRET = "disposable-whatsapp-followups-integration-secret"
 TEST_DATABASE_NAME = "whatsapp_followups_test"
-TEST_MIGRATION_REVISION = "20261112_35"
+TEST_MIGRATION_REVISION = "20261116_36"
 
 
 def _webhook_body(
@@ -167,6 +167,7 @@ def test_confirmed_outbound_persists_followup_schedule_in_postgres(
                 for table_name in (
                     "whatsapp_customer_followup_sequences",
                     "whatsapp_customer_followup_stages",
+                    "whatsapp_customer_followup_suppressions",
                     "whatsapp_manual_send_attempts",
                 ):
                     cursor.execute(

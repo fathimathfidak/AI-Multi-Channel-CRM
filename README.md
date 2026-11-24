@@ -167,21 +167,43 @@ The WhatsApp common automatic reply uses the WhatsApp webhook and Cloud API alre
 ## WhatsApp Consent and Messaging
 
 The initial fixed-text WhatsApp auto-reply is independently controlled by
-`WHATSAPP_INITIAL_AUTO_REPLY_ENABLED` and defaults to `false`. Automated
-no-response follow-up sending remains disabled. A confirmed manual salesperson
-message schedules persistent Follow-up 1 and Follow-up 2 stages at 24 and 48
-hours from provider acceptance; a newer confirmed manual message replaces the
-previous schedule. A linked, verified customer reply cancels due stages.
-`WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED` only gates consent diagnostics and does
-not enable message sending.
+`WHATSAPP_INITIAL_AUTO_REPLY_ENABLED` and defaults to `false`. A confirmed
+manual salesperson message schedules Follow-up 1 and Follow-up 2 at 24 and 48
+hours after provider acceptance. A newer confirmed manual message replaces
+the previous schedule. A linked, verified customer reply cancels active stages.
 
-Run the local database-backed worker with
-`python -m backend.whatsapp_followups`. It checks due stages, cancels stages
-that are no longer assigned or have a newer verified reply, and leaves other
-due stages pending. The worker has no WhatsApp sender: no follow-up message is
-sent until a suitable approved template, matching consent campaign, and
-explicitly implemented sending path are available. The scheduling uses the
-existing follow-up tables and requires their migrations to be applied.
+The follow-up worker sends only when explicitly enabled. Production sending
+defaults off with `WHATSAPP_FOLLOWUP_OUTBOUND_SENDING_ENABLED=false`; campaign
+consent diagnostics and enforcement must also be enabled with
+`WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED=true` and a configured
+`WHATSAPP_CUSTOMER_FOLLOWUP_CAMPAIGN_ID`. Before each send the worker checks
+the verified inbound history, lead identity and assignment, suppression,
+global opt-out, and campaign permission. It sends configured text only while
+the 24-hour service window is open. Outside that window it requires a currently
+Meta-approved template, an exact name/language match, valid configured
+parameters, and a template approval reference. Missing or invalid templates
+skip that stage; free text is never used as a fallback. Send outcomes that are
+uncertain become `unknown` and are not retried automatically.
+
+The `WHATSAPP_FOLLOWUP_TEST_MODE_ENABLED` switch also defaults off. When
+enabled, it restricts outbound follow-ups to leads in
+`WHATSAPP_FOLLOWUP_TEST_LEAD_IDS` whose E.164 numbers are also in
+`WHATSAPP_FOLLOWUP_TEST_PHONE_NUMBERS`. Both allowlists are required. The test
+delay is `WHATSAPP_FOLLOWUP_TEST_DELAY_SECONDS` (30–3600 seconds, default 300);
+it changes only schedules created for those allowlisted leads while test mode
+is enabled. Production schedules remain 24/48 hours. Configure stage text or
+template settings in `.env.example` before a controlled test; test mode does
+not bypass assignment, opt-out, or campaign-consent checks.
+
+“Not Interested” replies are recorded as persistent follow-up suppressions.
+Only explicit later re-engagement phrases clear that suppression
+automatically. An active CRM Admin can also reset it with
+`POST /admin/whatsapp/leads/{lead_id}/follow-up-suppression/reset`; resets are
+audited. Apply migration `20261116_36` before deploying this behavior.
+
+Run the database-backed worker with `python -m backend.whatsapp_followups`.
+It polls every 30 seconds. The worker does not send anything unless one of the
+explicit outbound or test-mode switches is enabled.
 
 For an assigned lead, the first eligible inbound WhatsApp message can trigger
 the existing fixed-text initial auto-reply once. The initial auto-reply is
@@ -712,7 +734,7 @@ Remove-Item Env:\WHATSAPP_WEBHOOK_TEST_DSN
 ```
 
 The WhatsApp follow-up persistence integration test uses a separate disposable
-database named `whatsapp_followups_test` migrated through `20261112_35`. Set
+database named `whatsapp_followups_test` migrated through `20261116_36`. Set
 `WHATSAPP_FOLLOWUPS_TEST_DSN` to its loopback PostgreSQL DSN to run
 `test_whatsapp_followups_postgres.py`. The test rejects non-loopback hosts and
 other database names, mocks the provider request, and removes its synthetic
@@ -739,8 +761,59 @@ Set these values in `.env` before starting the server:
 - `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BUSINESS_ACCOUNT_ID`: the connected WhatsApp number and WABA IDs. Incoming WhatsApp events not matching these configured IDs are ignored.
 - `WHATSAPP_ACCESS_TOKEN`: a private token with the required WhatsApp business messaging permission; template listing also requires WhatsApp business management access to the configured WABA. Meta permission grants are not inferred from the token being present.
 - `WHATSAPP_GRAPH_API_VERSION`: required Graph API version in `vNN.N` format, used by WhatsApp messaging and automatic replies. The backend does not silently select a fallback version.
+- `WHATSAPP_TOKEN_ENCRYPTION_KEY`: Fernet key used only when importing the existing WhatsApp environment-backed connection into the encrypted connection registry. Generate and configure it before using the import endpoint; this does not change the existing sender configuration.
 - `META_TEST_DB_PASSWORD`: your PostgreSQL password. Leave it out of source code and never commit `.env`.
 - `META_TEST_DB_NAME`: keep this as `meta_lead_test_db`.
+
+### WhatsApp connection registry
+
+Migrations `20261116_37` and `20261116_38` create the WhatsApp connection
+registry and per-connection routing. The Sales Manager's existing
+environment-backed sender remains unchanged; a registry connection is selected
+only for messages explicitly attributed to that Phone Number ID. Admin status
+endpoints omit access tokens. Registry status is local configuration state and
+does not by itself verify that a token is accepted by Meta.
+
+After applying the migration and setting `WHATSAPP_TOKEN_ENCRYPTION_KEY`, an
+Admin may explicitly import the existing environment-backed connection with
+`POST /admin/settings/integrations/whatsapp/connections/import-legacy`, sending
+only `display_phone_number` in the request body. The backend encrypts the
+environment token before storage and never returns it. This import does not
+change the sender used by existing messaging code.
+
+### WhatsApp Business App Coexistence
+
+Migrations `20261116_37` and `20261116_38` must be applied before registering
+or routing an additional number. `WHATSAPP_EMBEDDED_SIGNUP_ENABLED` remains
+`false` by default and gates multi-connection routing, despite its legacy name.
+`WHATSAPP_TOKEN_ENCRYPTION_KEY` must be configured to encrypt registry
+credentials. Manual sending from coexistence connections has a separate
+`WHATSAPP_COEXISTENCE_OUTBOUND_ENABLED` gate and remains disabled by default.
+
+Onboard an existing Business App number using Meta for Developers →
+WhatsApp → Production Setup → Register your WhatsApp phone number → Add new
+number. The Admin-only endpoint
+`POST /admin/settings/integrations/whatsapp/connections/register-dashboard`
+then accepts only the confirmed `display_phone_number`, `phone_number_id`, and
+`whatsapp_business_account_id`. The Dashboard access code is not an API access
+token and must not be sent to this endpoint. The backend reuses the configured
+`WHATSAPP_ACCESS_TOKEN`, makes read-only Graph API checks for the number's
+Coexistence state, WABA membership, and the CRM app subscription, then stores
+that existing token encrypted. If the existing token cannot access the new
+number, verification fails without registering it; no duplicate token is
+requested or created. The endpoint does not register a number with Meta,
+subscribe apps, or start contact/history synchronization.
+
+The WhatsApp Connections Admin page has been removed. Keep the Meta app's
+webhook subscription configured for `messages` and the coexistence fields
+required by the deployment. The existing Sales Manager environment-backed
+integration remains the fallback and is not changed by this process.
+Migration `20261116_39` adds the nullable `lead_messages.whatsapp_referral`
+JSONB column. Incoming webhook referral objects are stored intact on the same
+message row as the lead and WhatsApp connection, preserving Meta fields such as
+`source_type`, `source_id`, `headline`, `body`, and `ctwa_clid`. Apply this
+migration before deploying the updated webhook parser; no migration is applied
+automatically by the application.
 
 Start the local webhook server with:
 

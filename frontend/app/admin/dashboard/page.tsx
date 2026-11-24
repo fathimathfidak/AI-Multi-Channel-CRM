@@ -23,6 +23,11 @@ type DashboardSummary = {
   total_products: number;
 };
 
+type HotLeadData = {
+  name: string | null;
+  completed_sales_count: number;
+};
+
 type DashboardData = {
   period: {
     mode: "month" | "year";
@@ -39,10 +44,7 @@ type DashboardData = {
     completed_sales: number;
     cancelled_sales: number;
   };
-  hot_lead: {
-    name: string | null;
-    completed_sales_count: number;
-  };
+  hot_lead: HotLeadData;
   sales_trend: Array<{ month_label: string; sales_count: number; revenue: number }>;
   leads_by_source: Array<{ source_name: string; lead_count: number }>;
   lead_conversion: {
@@ -72,6 +74,42 @@ type DashboardData = {
     created_at: string | null;
   }>;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeHotLead(value: unknown): HotLeadData {
+  if (!isRecord(value)) {
+    return { name: null, completed_sales_count: 0 };
+  }
+
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  if (!name) {
+    return { name: null, completed_sales_count: 0 };
+  }
+
+  return {
+    name,
+    completed_sales_count:
+      typeof value.completed_sales_count === "number"
+      && Number.isInteger(value.completed_sales_count)
+      && value.completed_sales_count >= 0
+        ? value.completed_sales_count
+        : 0,
+  };
+}
+
+function normalizeDashboardData(value: unknown): DashboardData {
+  if (!isRecord(value)) {
+    throw new Error("Dashboard response was invalid");
+  }
+
+  return {
+    ...value,
+    hot_lead: normalizeHotLead(value.hot_lead),
+  } as DashboardData;
+}
 
 function authHeaders() {
   return { Authorization: `Bearer ${sessionStorage.getItem("access_token")}` };
@@ -103,16 +141,6 @@ function formatDate(value: string | null | undefined) {
   return `${day}/${month}/${year}`;
 }
 
-function formatRangeLabel(value: string | null | undefined) {
-  if (!value) return "--";
-  const [datePart] = value.split("T");
-  if (!datePart) return "--";
-  const [year, month, day] = datePart.split("-").map(Number);
-  if (!year || !month || !day) return "--";
-  const monthName = monthNames[month - 1] ?? "";
-  return `${monthName.slice(0, 3)} ${day}, ${year}`;
-}
-
 function toDonutStyle(entries: Array<{ label: string; value: number; color: string }>) {
   const total = entries.reduce((sum, entry) => sum + entry.value, 0) || 1;
   let offset = 0;
@@ -136,14 +164,16 @@ export default function AdminDashboardPage() {
   const router = useRouter();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [greeting, setGreeting] = useState("Good Morning");
-  const [periodMode, setPeriodMode] = useState<"month" | "year">("year");
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
 
   const years = useMemo(
-    () => Array.from({ length: 7 }, (_, index) => new Date().getFullYear() - index),
+    () => {
+      const currentYear = new Date().getFullYear();
+      return Array.from({ length: currentYear - 1999 }, (_, index) => currentYear - index);
+    },
     [],
   );
 
@@ -188,33 +218,62 @@ export default function AdminDashboardPage() {
       return;
     }
 
+    const controller = new AbortController();
+    let requestInFlight = false;
+    let hasLoadedDashboard = false;
+
     async function loadDashboard() {
-      setIsLoading(true);
+      if (requestInFlight || document.visibilityState !== "visible") return;
+      requestInFlight = true;
+      if (!hasLoadedDashboard) setIsLoading(true);
       setError("");
       try {
         const params = new URLSearchParams({
-          period: periodMode,
+          period: "month",
           year: String(selectedYear),
+          month: String(selectedMonth),
         });
-        if (periodMode === "month") {
-          params.set("month", String(selectedMonth));
-        }
         const response = await fetch(`${apiUrl}/admin/dashboard?${params}`, {
           headers: authHeaders(),
+          signal: controller.signal,
         });
-        const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.detail || "Dashboard data could not be loaded");
-        setDashboard(payload as DashboardData);
+        const payload: unknown = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const detail = isRecord(payload) && typeof payload.detail === "string"
+            ? payload.detail
+            : "Dashboard data could not be loaded";
+          throw new Error(detail);
+        }
+        setDashboard(normalizeDashboardData(payload));
+        hasLoadedDashboard = true;
       } catch (loadError) {
+        if (controller.signal.aborted) return;
         setError(loadError instanceof Error ? loadError.message : "Dashboard data could not be loaded");
-        setDashboard(null);
+        if (!hasLoadedDashboard) setDashboard(null);
       } finally {
-        setIsLoading(false);
+        requestInFlight = false;
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
 
     void loadDashboard();
-  }, [periodMode, router, selectedMonth, selectedYear]);
+    const refreshInterval = window.setInterval(() => {
+      void loadDashboard();
+    }, 5000);
+    const refreshOnFocus = () => void loadDashboard();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void loadDashboard();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+
+    return () => {
+      controller.abort();
+      window.clearInterval(refreshInterval);
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [router, selectedMonth, selectedYear]);
 
   if (!dashboard && !isLoading) {
     return (
@@ -235,26 +294,25 @@ export default function AdminDashboardPage() {
     );
   }
 
+  const hotLeadName = dashboard.hot_lead.name;
   const summaryCards = [
     { label: "Total Leads", value: formatNumber(dashboard.summary.total_leads), tone: "green", icon: "users" },
     { label: "Total Sales", value: formatNumber(dashboard.summary.total_sales), tone: "blue", icon: "sales" },
     { label: "Total Revenue", value: formatCurrency(dashboard.summary.total_revenue), tone: "purple", icon: "currency" },
     {
       label: "Hot Lead",
-      value: dashboard.hot_lead.name || "No Hot Lead Yet",
-      detail: dashboard.hot_lead.name
+      value: hotLeadName ?? "No Hot Lead Yet",
+      detail: hotLeadName !== null
         ? `${formatNumber(dashboard.hot_lead.completed_sales_count)} completed sales`
         : undefined,
       tone: "orange",
       icon: "alert",
     },
     { label: "Paid Amount", value: formatCurrency(dashboard.summary.paid_amount), tone: "teal", icon: "currency" },
-    { label: "Total Sales Persons", value: formatNumber(dashboard.summary.total_sales_persons), tone: "lavender", icon: "users" },
-    { label: "Business Managers", value: formatNumber(dashboard.summary.total_business_managers), tone: "purple", icon: "users" },
-    { label: "Total Products", value: formatNumber(dashboard.summary.total_products), tone: "gold", icon: "products" },
+    { label: "Sales Persons Added", value: formatNumber(dashboard.summary.total_sales_persons), tone: "lavender", icon: "users" },
+    { label: "Business Managers Added", value: formatNumber(dashboard.summary.total_business_managers), tone: "purple", icon: "users" },
+    { label: "Products Added", value: formatNumber(dashboard.summary.total_products), tone: "gold", icon: "products" },
   ];
-
-  const dateRangeLabel = `${formatRangeLabel(dashboard.period.start_date)} - ${formatRangeLabel(dashboard.period.end_date)}`;
 
   const trendValues = dashboard.sales_trend.length
     ? dashboard.sales_trend.map((entry) => entry.revenue)
@@ -267,6 +325,11 @@ export default function AdminDashboardPage() {
       return `${x},${y}`;
     })
     .join(" ");
+  const trendLabels = dashboard.period.mode === "month"
+    ? dashboard.sales_trend.filter((_, index, entries) => (
+    index === 0 || (index + 1) % 7 === 0 || index === entries.length - 1
+    ))
+    : dashboard.sales_trend;
 
   const sourceEntries = dashboard.leads_by_source.map((entry, index) => ({
     label: entry.source_name,
@@ -307,22 +370,12 @@ export default function AdminDashboardPage() {
           <p className="admin-dashboard-subtitle">Here&apos;s what&apos;s happening with your business today.</p>
         </div>
         <div className="admin-dashboard-period">
-          <span className="period-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M8 2v3M16 2v3M3.5 9.5h17M5 5.5h14a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2Z" /></svg>
-          </span>
-          <span className="period-label">{dateRangeLabel}</span>
-          <select value={periodMode} onChange={(event) => setPeriodMode(event.target.value as "month" | "year")} aria-label="Select dashboard period">
-            <option value="month">Current Month</option>
-            <option value="year">Current Year</option>
+          <select value={selectedMonth} onChange={(event) => setSelectedMonth(Number(event.target.value))} aria-label="Month">
+            {monthNames.map((month, index) => (
+              <option key={month} value={index + 1}>{month}</option>
+            ))}
           </select>
-          {periodMode === "month" ? (
-            <select value={selectedMonth} onChange={(event) => setSelectedMonth(Number(event.target.value))} aria-label="Select month">
-              {monthNames.map((month, index) => (
-                <option key={month} value={index + 1}>{month}</option>
-              ))}
-            </select>
-          ) : null}
-          <select value={selectedYear} onChange={(event) => setSelectedYear(Number(event.target.value))} aria-label="Select year">
+          <select value={selectedYear} onChange={(event) => setSelectedYear(Number(event.target.value))} aria-label="Year">
             {years.map((year) => (
               <option key={year} value={year}>{year}</option>
             ))}
@@ -348,7 +401,7 @@ export default function AdminDashboardPage() {
               <strong
                 className={
                   card.label === "Hot Lead"
-                    ? dashboard.hot_lead.name
+                    ? hotLeadName !== null
                       ? "admin-dashboard-hot-lead-value"
                       : "admin-dashboard-hot-lead-value admin-dashboard-hot-lead-value-empty"
                     : undefined
@@ -396,10 +449,10 @@ export default function AdminDashboardPage() {
               <p className="eyebrow">Performance</p>
               <h2>Sales & Revenue Trend</h2>
             </div>
-            <span>{dashboard.period.mode === "month" ? monthNames[selectedMonth - 1] : "Year"}</span>
+            <span>{monthNames[selectedMonth - 1]} {selectedYear}</span>
           </div>
           <div className="admin-dashboard-trend-chart">
-            <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Monthly sales revenue trend">
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Daily sales revenue trend">
               <defs>
                 <linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1">
                   <stop offset="0%" stopColor="#2c7a5b" stopOpacity="0.22" />
@@ -410,7 +463,7 @@ export default function AdminDashboardPage() {
               <polyline points={trendPoints} fill="none" stroke="#2c7a5b" strokeWidth="2" />
             </svg>
             <div className="admin-dashboard-trend-labels">
-              {dashboard.sales_trend.map((entry) => (
+              {trendLabels.map((entry) => (
                 <span key={entry.month_label}>{entry.month_label}</span>
               ))}
             </div>

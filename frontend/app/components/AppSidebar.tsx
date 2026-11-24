@@ -14,9 +14,10 @@ type AppSidebarProps = {
   onSignOut: () => void;
 };
 
-type AdminIconName = "grid" | "leads" | "people" | "sales" | "payments" | "products" | "social" | "reviews" | "reports" | "tasks" | "settings";
+type AdminIconName = "grid" | "leads" | "people" | "sales" | "payments" | "products" | "social" | "reviews" | "reports" | "tasks" | "settings" | "email";
 
 function NavIcon({ name }: { name: AdminIconName }) {
+  if (name === "email") return <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m4 7 8 6 8-6" /></svg>;
   if (name === "grid") return <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1" /><rect x="14" y="4" width="6" height="6" rx="1" /><rect x="4" y="14" width="6" height="6" rx="1" /><rect x="14" y="14" width="6" height="6" rx="1" /></svg>;
   if (name === "leads") return <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z" /><path d="M8 9h8M8 13h5M8 17h3" /></svg>;
   if (name === "people") return <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3" /><path d="M3.5 19c.5-3 2.2-4.5 5.5-4.5s5 1.5 5.5 4.5M16 6.5a2.5 2.5 0 0 1 0 5M16 14.5c2.7.2 4.1 1.7 4.5 4.5" /></svg>;
@@ -53,6 +54,7 @@ export default function AppSidebar({ user, onSignOut }: AppSidebarProps) {
           <p className="nav-label">Workspace</p>
           <a className={pathname === "/admin/dashboard" ? "nav-active" : undefined} href="/admin/dashboard"><NavIcon name="grid" /><span>Dashboard</span></a>
           <a className={pathname === "/admin/leads" ? "nav-active" : undefined} href="/admin/leads"><NavIcon name="leads" /><span>Leads</span></a>
+          <a className={pathname.startsWith("/admin/email") ? "nav-active" : undefined} href="/admin/email"><NavIcon name="email" /><span>Email</span></a>
           <a className={pathname === "/admin/sales-persons" ? "nav-active" : undefined} href="/admin/sales-persons"><NavIcon name="people" /><span>Sales Persons</span></a>
           <a className={pathname.startsWith("/admin/business-managers") ? "nav-active" : undefined} href="/admin/business-managers"><NavIcon name="people" /><span>Business Managers</span></a>
           <a className={pathname === "/admin/sales" ? "nav-active" : undefined} href="/admin/sales"><NavIcon name="sales" /><span>Sales</span></a>
@@ -78,7 +80,7 @@ export default function AppSidebar({ user, onSignOut }: AppSidebarProps) {
       <nav className="staff-nav" aria-label="Staff navigation">
         <p className="staff-nav-label">Workspace</p>
         <a className={pathname === basePath ? "staff-nav-active" : undefined} href={basePath}>Dashboard</a>
-        {isBusinessManager ? <><a className={pathname.startsWith(`${basePath}/sales-persons`) ? "staff-nav-active" : undefined} href={`${basePath}/sales-persons`}>Sales Persons</a><a className={pathname.startsWith(`${basePath}/tasks`) ? "staff-nav-active" : undefined} href={`${basePath}/tasks`}>Tasks</a></> : <><a className={pathname.startsWith(`${basePath}/leads`) ? "staff-nav-active" : undefined} href={`${basePath}/leads`}>Leads</a><a className={pathname.startsWith(`${basePath}/messages`) ? "staff-nav-active" : undefined} href={`${basePath}/messages`}>Messages</a><a className={pathname.startsWith(`${basePath}/tasks`) ? "staff-nav-active" : undefined} href={`${basePath}/tasks`}>Tasks</a></>}
+        {isBusinessManager ? <><a className={pathname.startsWith(`${basePath}/sales-persons`) ? "staff-nav-active" : undefined} href={`${basePath}/sales-persons`}>Sales Persons</a><a className={pathname.startsWith(`${basePath}/tasks`) ? "staff-nav-active" : undefined} href={`${basePath}/tasks`}>Tasks</a></> : <><a className={pathname.startsWith(`${basePath}/leads`) ? "staff-nav-active" : undefined} href={`${basePath}/leads`}>Leads</a><a className={pathname.startsWith(`${basePath}/messages`) ? "staff-nav-active" : undefined} href={`${basePath}/messages`}>Messages</a><a className={pathname.startsWith(`${basePath}/email`) ? "staff-nav-active" : undefined} href={`${basePath}/email`}>Email</a><a className={pathname.startsWith(`${basePath}/tasks`) ? "staff-nav-active" : undefined} href={`${basePath}/tasks`}>Tasks</a></>}
       </nav>
       <div className="staff-user"><span className="staff-user-avatar">{user.first_name.charAt(0)}</span><span><strong>{user.first_name} {user.last_name || ""}</strong><small>{title}</small></span></div>
       <button className="staff-sign-out" type="button" onClick={onSignOut}>Sign out</button>

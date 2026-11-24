@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, TypedDict
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
@@ -13,6 +13,11 @@ from backend.database import engine
 from backend.sales import get_sales_pipeline
 
 router = APIRouter(prefix="/admin", tags=["admin-dashboard"])
+
+
+class HotLeadData(TypedDict):
+    name: str | None
+    completed_sales_count: int
 
 
 def _default_year_month() -> tuple[int, int | None]:
@@ -53,6 +58,20 @@ def _normalize_datetime_value(value: Any) -> str | None:
     if isinstance(value, str):
         return value
     return str(value)
+
+
+def _normalize_hot_lead(value: Any) -> HotLeadData:
+    if value is None:
+        return {"name": None, "completed_sales_count": 0}
+
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return {"name": None, "completed_sales_count": 0}
+
+    return {
+        "name": name.strip(),
+        "completed_sales_count": int(value.get("completed_sales_count") or 0),
+    }
 
 
 def _current_lead_status_clause() -> str:
@@ -105,15 +124,18 @@ def get_dashboard_data(
                 SELECT COUNT(*)
                 FROM public.users
                 WHERE user_type_id = 3
+                  AND created_at >= :start_date AND created_at < :end_date
             ) AS total_sales_persons,
             (
                 SELECT COUNT(*)
                 FROM public.users
                 WHERE user_type_id = 2
+                  AND created_at >= :start_date AND created_at < :end_date
             ) AS total_business_managers,
             (
                 SELECT COUNT(*)
                 FROM public.products
+                WHERE created_at >= :start_date AND created_at < :end_date
             ) AS total_products
         """
     )
@@ -125,6 +147,7 @@ def get_dashboard_data(
         FROM public.sales AS s
         JOIN public.leads AS l ON l.lead_id = s.lead_id
         WHERE s.sale_status = 3
+          AND s.created_at >= :start_date AND s.created_at < :end_date
         GROUP BY l.lead_id, l.name
         ORDER BY completed_sales_count DESC, l.lead_id ASC
         LIMIT 1
@@ -153,6 +176,28 @@ def get_dashboard_data(
         """
     )
 
+    daily_sales_query = text(
+        """
+        /* monthly_sales */
+        WITH days AS (
+            SELECT generate_series(
+                :start_date,
+                :end_date - INTERVAL '1 day',
+                INTERVAL '1 day'
+            )::date AS trend_date
+        )
+        SELECT TO_CHAR(days.trend_date, 'DD') AS month_label,
+               COUNT(s.sale_id) AS sales_count,
+               COALESCE(SUM(s.sale_price), 0) AS revenue
+        FROM days
+        LEFT JOIN public.sales s
+            ON s.created_at >= days.trend_date
+           AND s.created_at < days.trend_date + INTERVAL '1 day'
+        GROUP BY days.trend_date
+        ORDER BY days.trend_date
+        """
+    )
+
     leads_by_source_query = text(
         """
         /* leads_by_source */
@@ -176,9 +221,12 @@ def get_dashboard_data(
                 COUNT(DISTINCT s.lead_id) AS converted_leads
             FROM public.leads l
             LEFT JOIN public.lead_assignments la
-                ON la.lead_id = l.lead_id AND la.unassigned_at IS NULL
+                ON la.lead_id = l.lead_id
+               AND la.unassigned_at IS NULL
+               AND la.assigned_at >= :start_date AND la.assigned_at < :end_date
             LEFT JOIN public.sales s
                 ON s.lead_id = l.lead_id
+               AND s.created_at >= :start_date AND s.created_at < :end_date
             WHERE l.created_at >= :start_date AND l.created_at < :end_date
         )
         SELECT *,
@@ -284,10 +332,19 @@ def get_dashboard_data(
             start_date=start,
             end_date=end,
         )
-        hot_lead = connection.execute(hot_lead_query).mappings().first()
+        hot_lead = connection.execute(
+            hot_lead_query,
+            {"start_date": start, "end_date": end},
+        ).mappings().first()
+        sales_trend_query = daily_sales_query if period == "month" else monthly_sales_query
+        sales_trend_parameters = (
+            {"start_date": start, "end_date": end}
+            if period == "month"
+            else {"selected_year": year or _default_year_month()[0]}
+        )
         monthly_sales = connection.execute(
-            monthly_sales_query,
-            {"selected_year": year or _default_year_month()[0]},
+            sales_trend_query,
+            sales_trend_parameters,
         ).mappings().all()
         leads_by_source = connection.execute(
             leads_by_source_query,
@@ -326,14 +383,7 @@ def get_dashboard_data(
         "total_products": int(summary_values.get("total_products") or 0),
     }
 
-    normalized_hot_lead = (
-        {
-            "name": hot_lead["name"],
-            "completed_sales_count": int(hot_lead["completed_sales_count"]),
-        }
-        if hot_lead is not None
-        else {"name": None, "completed_sales_count": 0}
-    )
+    normalized_hot_lead = _normalize_hot_lead(hot_lead)
 
     sales_trend = [
         {

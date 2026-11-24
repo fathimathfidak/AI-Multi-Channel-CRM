@@ -13,6 +13,7 @@ import pytest
 
 import backend.config as config
 import backend.main as main
+import backend.whatsapp_connections as whatsapp_connections
 import backend.whatsapp_webhook as whatsapp_webhook
 
 
@@ -56,6 +57,7 @@ def configure_meta_app_secret(monkeypatch):
     monkeypatch.setenv("WHATSAPP_GRAPH_API_VERSION", "v23.0")
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "")
     monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "")
+    monkeypatch.setenv("WHATSAPP_EMBEDDED_SIGNUP_ENABLED", "false")
     monkeypatch.setenv("WHATSAPP_INITIAL_AUTO_REPLY_ENABLED", "false")
     monkeypatch.setenv("WHATSAPP_CUSTOMER_FOLLOWUP_ENABLED", "false")
 
@@ -203,6 +205,12 @@ class FakeCursor:
         elif "record_whatsapp_customer_stop" in query:
             self.records.append(("customer_stop", params))
             self.result = ("revoked",)
+        elif "record_whatsapp_followup_not_interested" in query:
+            self.records.append(("followup_not_interested", params))
+            self.result = (True,)
+        elif "clear_whatsapp_followup_suppression" in query:
+            self.records.append(("followup_reengagement", params))
+            self.result = (True,)
         elif (
             "whatsapp_consent_global_opt_outs" in query
             and "SELECT EXISTS" in query
@@ -611,6 +619,121 @@ def test_new_number_creates_lead_assignment_notification_and_message(monkeypatch
     assert connection.rollbacks == 0
 
 
+def test_ctwa_referral_is_stored_with_message_and_connection(monkeypatch):
+    cursor = FakeCursor(leads={"919876543210": 42})
+    cursor.assignments[42] = 9
+    install_connection(monkeypatch, cursor)
+    monkeypatch.setattr(
+        whatsapp_webhook,
+        "whatsapp_embedded_signup_enabled",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        whatsapp_connections,
+        "active_connection_index",
+        lambda: {
+            "222222222": {
+                "connection_id": 73,
+                "phone_number_id": "222222222",
+                "whatsapp_business_account_id": "333333333",
+                "connection_type": "coexistence",
+            },
+        },
+    )
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "111111111")
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "333333333")
+
+    referral = {
+        "source_type": "ad",
+        "source_id": "23851234567890123",
+        "source_url": "https://fb.me/example-ad",
+        "headline": "Talk to our team",
+        "body": "See how our service can help.",
+        "media_type": "image",
+        "image_url": "https://example.test/ad-image.jpg",
+        "thumbnail_url": "https://example.test/ad-thumbnail.jpg",
+        "ctwa_clid": "test-click-id",
+        "future_meta_field": {"campaign": "launch"},
+    }
+    webhook_payload = payload(
+        text="I saw your ad and would like to know more.",
+        message_id="wamid.ctwa-1",
+        phone_number_id="222222222",
+        business_account_id="333333333",
+    )
+    webhook_payload["entry"][0]["changes"][0]["value"]["messages"][0][
+        "referral"
+    ] = referral
+
+    event = whatsapp_webhook._message_events(webhook_payload)[0]
+    processed, _reply_claim, message_stored = (
+        whatsapp_webhook._process_event(cursor, event)
+    )
+
+    assert processed is True
+    assert message_stored is True
+    message = next(
+        values for kind, values in cursor.records if kind == "message"
+    )
+    assert message["connection_id"] == 73
+    assert message["message_lead_id"] == 42
+    assert message["whatsapp_referral"].obj == referral
+
+
+@pytest.mark.parametrize(
+    ("phone_number_id", "business_account_id", "connection_id", "kind"),
+    [
+        ("1424986454036039", "3116664865190935", 1, "legacy"),
+        ("1058623910662087", "1510962400399129", 2, "coexistence"),
+    ],
+)
+def test_registered_number_routing_is_independent_of_sync_flag(
+    monkeypatch,
+    phone_number_id,
+    business_account_id,
+    connection_id,
+    kind,
+):
+    monkeypatch.setenv("WHATSAPP_COEXISTENCE_SYNC_ENABLED", "false")
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "1424986454036039")
+    monkeypatch.setenv("WHATSAPP_BUSINESS_ACCOUNT_ID", "3116664865190935")
+    monkeypatch.setattr(
+        whatsapp_webhook,
+        "whatsapp_embedded_signup_enabled",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        whatsapp_connections,
+        "active_connection_index",
+        lambda: {
+            "1424986454036039": {
+                "connection_id": 1,
+                "phone_number_id": "1424986454036039",
+                "whatsapp_business_account_id": "3116664865190935",
+                "connection_type": "legacy",
+            },
+            "1058623910662087": {
+                "connection_id": 2,
+                "phone_number_id": "1058623910662087",
+                "whatsapp_business_account_id": "1510962400399129",
+                "connection_type": "coexistence",
+            },
+        },
+    )
+
+    events = whatsapp_webhook._message_events(
+        payload(
+            phone_number_id=phone_number_id,
+            business_account_id=business_account_id,
+        )
+    )
+
+    assert len(events) == 1
+    assert events[0]["phone_number_id"] == phone_number_id
+    assert events[0]["connection_id"] == connection_id
+    assert events[0]["connection_type"] == kind
+
+
 def test_verified_stop_records_inbound_provenance_and_global_revocation(
     monkeypatch,
 ):
@@ -683,6 +806,99 @@ def test_clear_opt_out_phrases_are_persisted_and_suppress_initial_reply(
     assert not any(kind == "auto_reply_claim" for kind, _ in cursor.records)
     assert any(kind == "message" for kind, _ in cursor.records)
     assert requests_sent == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not Interested",
+        "I'm not interested, thank you",
+        "I am not interested in your offer",
+        "No, not interested",
+    ],
+)
+def test_explicit_not_interested_records_followup_suppression(
+    monkeypatch,
+    text,
+):
+    cursor = FakeCursor(leads={"919876543210": 42})
+    cursor.assignments[42] = 9
+    cursor.followup_sequences = [{
+        "sequence_id": 1,
+        "lead_id": 42,
+        "started_at": datetime.now(timezone.utc) - timedelta(hours=1),
+        "status": "active",
+    }]
+    cursor.followup_stages = [{
+        "stage_id": 1,
+        "sequence_id": 1,
+        "status": "pending",
+        "reason": None,
+    }]
+    install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(text=text, message_id="wamid.not-interested"),
+    )
+
+    assert response.status_code == 200
+    suppression = next(
+        values for kind, values in cursor.records
+        if kind == "followup_not_interested"
+    )
+    assert suppression["message_text"] == text
+    assert cursor.followup_sequences[0]["status"] == "cancelled"
+    assert cursor.followup_stages[0]["reason"] == "customer_not_interested"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello",
+        "I'm interested, but not interested in that option",
+        "I was not interested before",
+        "Please tell me what not interested means",
+    ],
+)
+def test_ordinary_or_ambiguous_replies_do_not_suppress_future_followups(
+    monkeypatch,
+    text,
+):
+    cursor = FakeCursor(leads={"919876543210": 42})
+    cursor.assignments[42] = 9
+    install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(text=text),
+    )
+
+    assert response.status_code == 200
+    assert not any(
+        kind == "followup_not_interested"
+        for kind, _ in cursor.records
+    )
+
+
+def test_explicit_reengagement_clears_followup_suppression(monkeypatch):
+    cursor = FakeCursor(leads={"919876543210": 42})
+    cursor.assignments[42] = 9
+    install_connection(monkeypatch, cursor)
+
+    response = signed_webhook_post(
+        TestClient(main.app),
+        json_body=payload(
+            text="I'm interested",
+            message_id="wamid.followup-reengagement",
+        ),
+    )
+
+    assert response.status_code == 200
+    assert any(
+        kind == "followup_reengagement"
+        for kind, _ in cursor.records
+    )
 
 
 @pytest.mark.parametrize(
@@ -1971,7 +2187,7 @@ def test_whatsapp_opt_out_is_stored_and_still_blocks_immediate_reply(
     assert len(inbound) == 1
     assert inbound[0]["message_lead_id"] == 42
     assert sum(kind == "customer_stop" for kind, _ in cursor.records) == 1
-    assert requests_sent == [1]
+    assert requests_sent == []
 
 
 def test_unassigned_lead_is_stored_but_not_replied(monkeypatch):

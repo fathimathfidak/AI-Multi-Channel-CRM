@@ -106,6 +106,7 @@ class StaffConnection:
         self.manual_attempt = None
         self.inserted_messages = []
         self.executed_statements = []
+        self.executed_parameters = []
         self.existing_provider_ids = set()
 
     def __enter__(self):
@@ -118,6 +119,7 @@ class StaffConnection:
         sql = str(statement)
         self.executed_statements.append(sql)
         params = parameters or statement.compile().params
+        self.executed_parameters.append(params)
         if (
             "INSERT INTO public.whatsapp_manual_send_attempts" in sql
         ):
@@ -570,6 +572,82 @@ def test_sales_person_sees_only_own_assigned_leads(monkeypatch):
     assert response.json()["leads"][0]["lead_id"] == 101
     lead_query = engine.connection.executed_statements[1]
     assert "leads.canonical_phone" not in lead_query
+
+
+def test_sales_person_leads_combine_filters_with_active_assignment_scope(
+    monkeypatch,
+):
+    engine = StaffEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).get(
+        "/staff/sales-person/leads?page=2&page_size=10&search=Jamie+Smith"
+        "&market_source_id=5&priority_id=2"
+        "&from_date=2026-09-01&to_date=2026-09-30"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["current_page"] == 2
+    assert body["page_size"] == 10
+    assert body["total_count"] == 1
+    count_sql, leads_sql = engine.connection.executed_statements
+    for sql in (count_sql, leads_sql):
+        assert all(
+            f"leads.{field}" in sql
+            for field in ("name", "phone", "email", "company")
+        )
+        assert "leads.market_source_id" in sql
+        assert "leads.priority_id" in sql
+        assert "leads.created_at" in sql
+        assert "lead_assignments.user_id" in sql
+        assert "lead_assignments.unassigned_at IS NULL" in sql
+
+    count_params, lead_params = engine.connection.executed_parameters
+    assert "%Jamie Smith%" in count_params.values()
+    assert 5 in count_params.values()
+    assert 2 in count_params.values()
+    assert 22 in count_params.values()
+    assert "%Jamie Smith%" in lead_params.values()
+    assert 10 in lead_params.values()
+
+
+def test_sales_person_lead_options_use_existing_lookups(monkeypatch):
+    class OptionsConnection(StaffConnection):
+        def execute(self, statement, parameters=None):
+            sql = str(statement)
+            if "market_sources" in sql:
+                self.executed_statements.append(sql)
+                return Result(rows=[{
+                    "market_source_id": 5,
+                    "name": "WhatsApp",
+                }])
+            if "priority" in sql:
+                self.executed_statements.append(sql)
+                return Result(rows=[{"priority_id": 2, "name": "HOT"}])
+            return super().execute(statement, parameters)
+
+    class OptionsEngine:
+        def __init__(self):
+            self.connection = OptionsConnection()
+
+        def connect(self):
+            return self.connection
+
+    engine = OptionsEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).get(
+        "/staff/sales-person/lead-options"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "market_sources": [{"market_source_id": 5, "name": "WhatsApp"}],
+        "priorities": [{"priority_id": 2, "name": "HOT"}],
+    }
 
 
 def test_sales_person_can_read_assigned_lead_messages(monkeypatch):
@@ -1889,6 +1967,9 @@ def test_roles_cannot_cross_access_staff_endpoints():
     client = TestClient(main.app)
 
     assert client.get("/staff/sales-person/leads").status_code == 403
+    assert client.get(
+        "/staff/sales-person/lead-options"
+    ).status_code == 403
     main.app.dependency_overrides[auth.current_user] = lambda: SALES
     assert client.get(
         "/staff/business-manager/sales-persons").status_code == 403
@@ -1902,4 +1983,40 @@ def test_staff_role_dependencies_reject_admin():
 
     assert client.get("/staff/sales-person/leads").status_code == 403
     assert client.get(
+        "/staff/sales-person/lead-options"
+    ).status_code == 403
+    assert client.get(
         "/staff/business-manager/sales-persons").status_code == 403
+
+
+def test_admin_can_reset_whatsapp_followup_suppression(monkeypatch):
+    engine = StaffEngine()
+    executed = {}
+
+    def execute(statement, parameters=None):
+        executed["sql"] = str(statement)
+        executed["parameters"] = parameters
+        return Result(scalar=True)
+
+    engine.connection.execute = execute
+    monkeypatch.setattr(staff, "engine", engine)
+    monkeypatch.setitem(
+        main.app.dependency_overrides,
+        staff.admin_user,
+        lambda: {"user_id": 1, "user_type_id": 1, "status": 1},
+    )
+
+    response = TestClient(main.app).post(
+        "/admin/whatsapp/leads/101/follow-up-suppression/reset",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "lead_id": 101,
+        "suppression": "cleared",
+    }
+    assert "admin_reset_whatsapp_followup_suppression" in executed["sql"]
+    assert executed["parameters"] == {
+        "lead_id": 101,
+        "admin_user_id": 1,
+    }

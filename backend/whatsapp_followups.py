@@ -15,6 +15,7 @@ from sqlalchemy import text
 from backend.config import (
     whatsapp_customer_followup_campaign_id,
     whatsapp_followup_outbound_enabled,
+    whatsapp_embedded_signup_enabled,
     whatsapp_followup_template,
     whatsapp_followup_test_delay_seconds,
     whatsapp_followup_test_lead_ids,
@@ -24,6 +25,10 @@ from backend.config import (
     whatsapp_graph_api_version,
 )
 from backend.database import engine
+from backend.whatsapp_connections import (
+    connection_access_token,
+    connection_settings,
+)
 from backend.whatsapp_consent import check_customer_followup_permission
 from backend.whatsapp_phone import canonicalize_phone, mask_phone
 from backend.whatsapp_provider import (
@@ -61,6 +66,7 @@ def schedule_followup_cycle(
     sales_person_id: int,
     trigger_message_id: str,
     accepted_at: datetime,
+    connection_id: int | None = None,
 ) -> bool:
     """Create two stages for a confirmed outbound message, once per provider ID."""
     if not trigger_message_id or not TEST_PROVIDER_ID_PATTERN.fullmatch(
@@ -69,6 +75,31 @@ def schedule_followup_cycle(
         raise ValueError("A valid provider message ID is required")
     if accepted_at.tzinfo is None:
         raise ValueError("Accepted outbound timestamp must be timezone-aware")
+    if connection_id is not None:
+        if not whatsapp_embedded_signup_enabled():
+            return False
+        try:
+            connection_settings_row = connection_settings(connection_id)
+        except LookupError:
+            logger.warning(
+                "WhatsApp follow-up event=schedule_suppressed "
+                "lead_id=%s reason=connection_missing",
+                lead_id,
+            )
+            return False
+        if (
+            connection_settings_row["status"] != "active"
+            or (
+                connection_settings_row["connection_type"] != "legacy"
+                and connection_settings_row["followups_enabled"] is not True
+            )
+        ):
+            logger.info(
+                "WhatsApp follow-up event=schedule_suppressed "
+                "lead_id=%s reason=connection_followups_disabled",
+                lead_id,
+            )
+            return False
 
     suppression_exists = connection.execute(
         text(
@@ -104,9 +135,19 @@ def schedule_followup_cycle(
     if existing_trigger is not None:
         return False
 
-    newer_accepted_message = connection.execute(
-        text(
-            """
+    newer_attempt_sql = (
+        """
+            SELECT EXISTS (
+                SELECT 1
+                FROM public.whatsapp_manual_send_attempts
+                WHERE lead_id = :lead_id
+                  AND status = 'accepted'
+                  AND accepted_at > :accepted_at
+                  AND whatsapp_connection_id = :connection_id
+            )
+        """
+        if connection_id is not None
+        else """
             SELECT EXISTS (
                 SELECT 1
                 FROM public.whatsapp_manual_send_attempts
@@ -114,16 +155,34 @@ def schedule_followup_cycle(
                   AND status = 'accepted'
                   AND accepted_at > :accepted_at
             )
-            """
-        ),
-        {"lead_id": lead_id, "accepted_at": accepted_at},
+        """
+    )
+    newer_attempt_params = {
+        "lead_id": lead_id,
+        "accepted_at": accepted_at,
+    }
+    if connection_id is not None:
+        newer_attempt_params["connection_id"] = connection_id
+    newer_accepted_message = connection.execute(
+        text(newer_attempt_sql),
+        newer_attempt_params,
     ).scalar_one()
     if newer_accepted_message:
         return False
 
-    newer_active_sequence = connection.execute(
-        text(
-            """
+    newer_sequence_sql = (
+        """
+            SELECT EXISTS (
+                SELECT 1
+                FROM public.whatsapp_customer_followup_sequences
+                WHERE lead_id = :lead_id
+                  AND status = 'active'
+                  AND started_at > :accepted_at
+                  AND whatsapp_connection_id = :connection_id
+            )
+        """
+        if connection_id is not None
+        else """
             SELECT EXISTS (
                 SELECT 1
                 FROM public.whatsapp_customer_followup_sequences
@@ -131,16 +190,49 @@ def schedule_followup_cycle(
                   AND status = 'active'
                   AND started_at > :accepted_at
             )
-            """
-        ),
-        {"lead_id": lead_id, "accepted_at": accepted_at},
+        """
+    )
+    newer_sequence_params = {
+        "lead_id": lead_id,
+        "accepted_at": accepted_at,
+    }
+    if connection_id is not None:
+        newer_sequence_params["connection_id"] = connection_id
+    newer_active_sequence = connection.execute(
+        text(newer_sequence_sql),
+        newer_sequence_params,
     ).scalar_one()
     if newer_active_sequence:
         return False
 
-    newer_customer_reply = connection.execute(
-        text(
-            """
+    newer_reply_sql = (
+        """
+            SELECT EXISTS (
+                SELECT 1
+                FROM public.whatsapp_processed_messages AS message
+                JOIN public.leads AS lead
+                  ON lead.lead_id = message.lead_id
+                WHERE message.lead_id = :lead_id
+                  AND message.direction = 'inbound'
+                  AND message.signature_verified IS TRUE
+                  AND message.whatsapp_connection_id = :connection_id
+                  AND regexp_replace(
+                      message.sender_e164, '[^0-9]', '', 'g'
+                  ) = regexp_replace(
+                      COALESCE(lead.canonical_phone, lead.phone),
+                      '[^0-9]', '', 'g'
+                  )
+                  AND (
+                      message.provider_event_at >= :accepted_at
+                      OR (
+                          message.provider_event_at IS NULL
+                          AND message.ingested_at >= :accepted_at
+                      )
+                  )
+            )
+        """
+        if connection_id is not None
+        else """
             SELECT EXISTS (
                 SELECT 1
                 FROM public.whatsapp_processed_messages AS message
@@ -163,21 +255,35 @@ def schedule_followup_cycle(
                       )
                   )
             )
-            """
-        ),
-        {"lead_id": lead_id, "accepted_at": accepted_at},
+        """
+    )
+    newer_reply_params = {"lead_id": lead_id, "accepted_at": accepted_at}
+    if connection_id is not None:
+        newer_reply_params["connection_id"] = connection_id
+    newer_customer_reply = connection.execute(
+        text(newer_reply_sql),
+        newer_reply_params,
     ).scalar_one()
     if newer_customer_reply:
         return False
 
+    active_scope = (
+        "AND whatsapp_connection_id = :connection_id"
+        if connection_id is not None
+        else ""
+    )
+    active_scope_params = {"lead_id": lead_id}
+    if connection_id is not None:
+        active_scope_params["connection_id"] = connection_id
     connection.execute(
         text(
-            """
+            f"""
             WITH active_sequences AS (
                 SELECT sequence_id
                 FROM public.whatsapp_customer_followup_sequences
                 WHERE lead_id = :lead_id
                   AND status = 'active'
+                  {active_scope}
             )
             UPDATE public.whatsapp_customer_followup_stages
             SET status = 'cancelled',
@@ -187,19 +293,20 @@ def schedule_followup_cycle(
               AND status IN ('pending', 'processing')
             """
         ),
-        {"lead_id": lead_id},
+        active_scope_params,
     )
     connection.execute(
         text(
-            """
+            f"""
             UPDATE public.whatsapp_customer_followup_sequences
             SET status = 'cancelled',
                 updated_at = clock_timestamp()
             WHERE lead_id = :lead_id
               AND status = 'active'
+              {active_scope}
             """
         ),
-        {"lead_id": lead_id},
+        active_scope_params,
     )
     campaign_id = whatsapp_customer_followup_campaign_id()
     if campaign_id is not None:
@@ -222,9 +329,19 @@ def schedule_followup_cycle(
             )
             campaign_id = None
 
-    sequence = connection.execute(
-        text(
-            """
+    sequence_sql = (
+        """
+            INSERT INTO public.whatsapp_customer_followup_sequences
+                (lead_id, sales_person_id, trigger_message_id, status,
+                 started_at, campaign_id, whatsapp_connection_id)
+            VALUES
+                (:lead_id, :sales_person_id, :trigger_message_id,
+                 'active', :accepted_at, :campaign_id, :connection_id)
+            ON CONFLICT (trigger_message_id) DO NOTHING
+            RETURNING sequence_id
+        """
+        if connection_id is not None
+        else """
             INSERT INTO public.whatsapp_customer_followup_sequences
                 (lead_id, sales_person_id, trigger_message_id, status,
                  started_at, campaign_id)
@@ -233,15 +350,20 @@ def schedule_followup_cycle(
                  'active', :accepted_at, :campaign_id)
             ON CONFLICT (trigger_message_id) DO NOTHING
             RETURNING sequence_id
-            """
-        ),
-        {
-            "lead_id": lead_id,
-            "sales_person_id": sales_person_id,
-            "trigger_message_id": trigger_message_id,
-            "accepted_at": accepted_at,
-            "campaign_id": campaign_id,
-        },
+        """
+    )
+    sequence_params = {
+        "lead_id": lead_id,
+        "sales_person_id": sales_person_id,
+        "trigger_message_id": trigger_message_id,
+        "accepted_at": accepted_at,
+        "campaign_id": campaign_id,
+    }
+    if connection_id is not None:
+        sequence_params["connection_id"] = connection_id
+    sequence = connection.execute(
+        text(sequence_sql),
+        sequence_params,
     ).mappings().first()
     if sequence is None:
         return False
@@ -321,10 +443,33 @@ def cancel_followups_for_customer_reply(
     lead_id: int,
     inbound_at: datetime,
     reason: str = "customer_replied",
+    connection_id: int | None = None,
 ) -> int:
     """Cancel cycles begun no later than a linked, verified customer reply."""
-    cursor.execute(
+    scoped_sql = (
         """
+        WITH cancelled_sequences AS (
+            UPDATE public.whatsapp_customer_followup_sequences
+            SET status = 'cancelled',
+                updated_at = clock_timestamp()
+            WHERE lead_id = %(lead_id)s
+              AND whatsapp_connection_id = %(connection_id)s
+              AND status = 'active'
+              AND started_at <= %(inbound_at)s
+            RETURNING sequence_id
+        )
+        UPDATE public.whatsapp_customer_followup_stages AS stage
+        SET status = 'cancelled',
+            reason = %(reason)s,
+            updated_at = clock_timestamp()
+        WHERE stage.sequence_id IN (
+            SELECT sequence_id FROM cancelled_sequences
+        )
+          AND stage.status IN ('pending', 'processing')
+        RETURNING stage.stage_id
+        """
+        if connection_id is not None
+        else """
         WITH cancelled_sequences AS (
             UPDATE public.whatsapp_customer_followup_sequences
             SET status = 'cancelled',
@@ -343,9 +488,16 @@ def cancel_followups_for_customer_reply(
         )
           AND stage.status IN ('pending', 'processing')
         RETURNING stage.stage_id
-        """,
-        {"lead_id": lead_id, "inbound_at": inbound_at, "reason": reason},
+        """
     )
+    parameters = {
+        "lead_id": lead_id,
+        "inbound_at": inbound_at,
+        "reason": reason,
+    }
+    if connection_id is not None:
+        parameters["connection_id"] = connection_id
+    cursor.execute(scoped_sql, parameters)
     rows = cursor.fetchall()
     return len(rows)
 
@@ -355,6 +507,17 @@ def _stage_statement(
     *,
     order_limit_lock: str = "",
 ):
+    connection_id_column = (
+        "followup_sequence.whatsapp_connection_id"
+        if whatsapp_embedded_signup_enabled()
+        else "NULL::BIGINT"
+    )
+    latest_connection_condition = (
+        "AND message.whatsapp_connection_id = "
+        "followup_sequence.whatsapp_connection_id"
+        if whatsapp_embedded_signup_enabled()
+        else ""
+    )
     return text(
         f"""
         SELECT stage.stage_id,
@@ -365,6 +528,7 @@ def _stage_statement(
                followup_sequence.lead_id,
                followup_sequence.sales_person_id,
                followup_sequence.campaign_id,
+               {connection_id_column} AS whatsapp_connection_id,
                followup_sequence.trigger_message_id,
                followup_sequence.started_at,
                lead.phone,
@@ -415,14 +579,17 @@ def _stage_statement(
             WHERE message.lead_id = followup_sequence.lead_id
               AND message.direction = 'inbound'
               AND message.signature_verified IS TRUE
+              {latest_connection_condition}
               AND regexp_replace(
                   message.sender_e164, '[^0-9]', '', 'g'
               ) = regexp_replace(
                   COALESCE(lead.canonical_phone, lead.phone),
                   '[^0-9]', '', 'g'
               )
-            ORDER BY message.provider_event_at DESC NULLS LAST,
-                     message.ingested_at DESC,
+            ORDER BY COALESCE(
+                         message.provider_event_at,
+                         message.ingested_at
+                     ) DESC,
                      message.message_id DESC
             LIMIT 1
         ) AS latest ON TRUE
@@ -726,8 +893,25 @@ def _build_followup_message(
 
 
 def _send_whatsapp_followup_stage(stage: dict[str, Any]) -> str:
-    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
-    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    connection_id = stage.get("whatsapp_connection_id")
+    if connection_id is None:
+        access_token = os.getenv("WHATSAPP_ACCESS_TOKEN")
+        phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+    else:
+        try:
+            connection = connection_settings(int(connection_id))
+            if (
+                connection["status"] != "active"
+                or (
+                    connection["connection_type"] != "legacy"
+                    and connection["followups_enabled"] is not True
+                )
+            ):
+                raise FollowupStageSkip("connection_followups_disabled")
+            access_token = connection_access_token(int(connection_id))
+            phone_number_id = connection["phone_number_id"]
+        except (LookupError, RuntimeError, ValueError) as error:
+            raise FollowupStageSkip("whatsapp_connection_unavailable") from error
     try:
         api_version = whatsapp_graph_api_version()
     except RuntimeError as error:
@@ -819,6 +1003,7 @@ def _run_whatsapp_followup_job(
         "cancelled_opted_out": 0,
         "skipped": 0,
         "deferred_outbound_disabled": 0,
+        "deferred_test_mode_allowlist": 0,
         "sends_accepted": 0,
         "sends_failed": 0,
         "sends_unknown": 0,
@@ -877,6 +1062,15 @@ def _run_whatsapp_followup_job(
                 )
                 if ineligible is not None:
                     reason, cancel_sequence = ineligible
+                    if reason == "test_mode_allowlist_mismatch":
+                        summary["deferred_test_mode_allowlist"] += 1
+                        logger.info(
+                            "WhatsApp follow-up event=stage_deferred "
+                            "stage_id=%s reason=%s",
+                            stage["stage_id"],
+                            reason,
+                        )
+                        continue
                     if cancel_sequence:
                         _cancel_due_sequence(
                             connection,
@@ -995,6 +1189,33 @@ def _run_whatsapp_followup_job(
             )
             if ineligible is not None:
                 reason, cancel_sequence = ineligible
+                if reason == "test_mode_allowlist_mismatch":
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE public.whatsapp_customer_followup_stages
+                            SET status = 'pending',
+                                attempted_at = NULL,
+                                attempts = GREATEST(attempts - 1, 0),
+                                reason = :reason,
+                                updated_at = clock_timestamp()
+                            WHERE stage_id = :stage_id
+                              AND status = 'processing'
+                            """
+                        ),
+                        {
+                            "stage_id": current_stage["stage_id"],
+                            "reason": reason,
+                        },
+                    )
+                    summary["deferred_test_mode_allowlist"] += 1
+                    logger.info(
+                        "WhatsApp follow-up event=stage_deferred "
+                        "stage_id=%s reason=%s",
+                        current_stage["stage_id"],
+                        reason,
+                    )
+                    continue
                 if cancel_sequence:
                     _cancel_due_sequence(
                         connection,
@@ -1146,6 +1367,8 @@ def main() -> None:
             "WhatsApp follow-up test mode requires both test lead IDs "
             "and E.164 phone numbers"
         )
+    if test_mode:
+        whatsapp_followup_test_delay_seconds()
     logger.info(
         "WhatsApp follow-up worker started outbound_enabled=%s test_mode=%s",
         whatsapp_followup_outbound_enabled(),
