@@ -44,6 +44,7 @@ class Result:
 class WebhookConnection:
     def __init__(self):
         self.processed = {}
+        self.statements = []
         self.posts = {
             "med-1": {
                 "product_name": "Toyota Fortuner",
@@ -69,6 +70,7 @@ class WebhookConnection:
 
     def execute(self, statement, parameters=None):
         sql = str(statement)
+        self.statements.append(sql)
         values = parameters or {}
 
         if "INSERT INTO public.instagram_processed_comments" in sql:
@@ -334,9 +336,20 @@ def test_webhook_diagnostics_cover_safe_processing_stages(
         assert private_value not in caplog.text
 
 
-def test_zero_entry_id_is_diagnosed_without_logging_identifiers(
+@pytest.mark.parametrize(
+    ("account_id", "entry_id_state"),
+    [
+        ("absent", "missing"),
+        (None, "missing"),
+        (0, "zero"),
+        ("0", "zero"),
+    ],
+)
+def test_missing_or_zero_entry_id_is_not_claimed(
     monkeypatch,
     caplog,
+    account_id,
+    entry_id_state,
 ):
     engine = WebhookEngine()
     monkeypatch.setattr(webhook, "engine", engine)
@@ -345,23 +358,108 @@ def test_zero_entry_id_is_diagnosed_without_logging_identifiers(
     payload = _webhook_payload(
         comment_id="private-zero-id-comment",
         text="private comment text",
-        from_id="private-customer-id",
+        from_id="acc-1",
         from_username="private-customer-name",
-        account_id="0",
+        account_id=account_id,
+    )
+    if account_id == "absent":
+        del payload["entry"][0]["id"]
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        response = _signed_post(client, payload)
+
+    assert response.status_code == 200
+    assert engine.connection.processed == {}
+    assert f"entry_id_state={entry_id_state}" in caplog.text
+    assert "claim_result=invalid_account_id" in caplog.text
+    assert "worker_scheduled=false" in caplog.text
+    assert "private-zero-id-comment" not in caplog.text
+    assert "private-customer-name" not in caplog.text
+    assert "private comment text" not in caplog.text
+
+
+def test_unmatched_entry_id_is_not_claimed(monkeypatch, caplog):
+    engine = WebhookEngine()
+    monkeypatch.setattr(webhook, "engine", engine)
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="private-unmatched-comment",
+        text="private comment text",
+        from_id="acc-1",
+        from_username="private-customer-name",
+        account_id="unmatched-account",
     )
 
     with caplog.at_level(logging.WARNING, logger=webhook.__name__):
         response = _signed_post(client, payload)
 
     assert response.status_code == 200
-    assert engine.connection.processed["private-zero-id-comment"] == "skipped"
-    assert "entry_id_state=zero" in caplog.text
+    assert engine.connection.processed == {}
+    assert "entry_id_state=nonzero" in caplog.text
     assert "account_match=false" in caplog.text
-    assert "result=skipped reason=account_not_matched" in caplog.text
-    assert "private-zero-id-comment" not in caplog.text
-    assert "private-customer-id" not in caplog.text
-    assert "private-customer-name" not in caplog.text
-    assert "private comment text" not in caplog.text
+    assert "claim_result=account_not_matched" in caplog.text
+    assert "worker_scheduled=false" in caplog.text
+    assert "private-unmatched-comment" not in caplog.text
+
+
+def test_invalid_then_valid_delivery_with_same_comment_id_is_claimed(
+    monkeypatch,
+    caplog,
+):
+    engine = WebhookEngine()
+    scheduled = []
+    monkeypatch.setattr(webhook, "engine", engine)
+
+    async def record_scheduled_worker(event, comment_id, *_args):
+        scheduled.append((event["instagram_account_id"], comment_id))
+
+    monkeypatch.setattr(
+        webhook,
+        "_process_claimed_comment",
+        record_scheduled_worker,
+    )
+
+    client = TestClient(main.app)
+    invalid_payload = _webhook_payload(
+        comment_id="retry-after-invalid-entry",
+        text="private comment text",
+        from_id="acc-1",
+        from_username="private-customer-name",
+        account_id="0",
+    )
+    valid_payload = _webhook_payload(
+        comment_id="retry-after-invalid-entry",
+        text="private comment text",
+        from_id="customer-1",
+        from_username="private-customer-name",
+        account_id="acc-1",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        invalid_response = _signed_post(client, invalid_payload)
+        valid_response = _signed_post(client, valid_payload)
+
+    assert invalid_response.status_code == 200
+    assert valid_response.status_code == 200
+    assert engine.connection.processed == {
+        "retry-after-invalid-entry": "processing",
+    }
+    assert scheduled == [("acc-1", "retry-after-invalid-entry")]
+    assert "claim_result=invalid_account_id" in caplog.text
+    assert "claim_result=claimed" in caplog.text
+    active_account_index = next(
+        index
+        for index, statement in enumerate(engine.connection.statements)
+        if "FROM public.social_accounts" in statement
+        and "FOR SHARE" in statement
+    )
+    claim_index = next(
+        index
+        for index, statement in enumerate(engine.connection.statements)
+        if "INSERT INTO public.instagram_processed_comments" in statement
+    )
+    assert active_account_index < claim_index
 
 
 def test_self_authored_comment_by_id_is_skipped(monkeypatch, caplog):

@@ -188,6 +188,57 @@ def _set_comment_status(comment_id: str, status: str) -> None:
         )
 
 
+def _active_instagram_account(account_id: Any) -> Any | None:
+    if _entry_id_state(account_id) != "nonzero":
+        return None
+
+    account_statement = text(
+        "SELECT social_account_id, external_account_id, username, "
+        "access_token_encrypted, token_expires_at, granted_scopes "
+        "FROM public.social_accounts "
+        "WHERE platform = 'Instagram' AND status = 1 "
+        "AND external_account_id = :external_account_id"
+    )
+    with engine.connect() as connection:
+        return connection.execute(
+            account_statement,
+            {"external_account_id": str(account_id)},
+        ).mappings().first()
+
+
+def _claim_comment_for_active_account(
+    account_id: Any,
+    comment_id: str,
+) -> tuple[bool, bool]:
+    account_statement = text(
+        "SELECT social_account_id, external_account_id, username, "
+        "access_token_encrypted, token_expires_at, granted_scopes "
+        "FROM public.social_accounts "
+        "WHERE platform = 'Instagram' AND status = 1 "
+        "AND external_account_id = :external_account_id "
+        "FOR SHARE"
+    )
+    with engine.begin() as connection:
+        account = connection.execute(
+            account_statement,
+            {"external_account_id": str(account_id)},
+        ).mappings().first()
+        if account is None:
+            return False, False
+
+        claimed_id = connection.execute(
+            text(
+                "INSERT INTO public.instagram_processed_comments "
+                "(comment_id, status) VALUES (:comment_id, 'processing') "
+                "ON CONFLICT (comment_id) DO NOTHING "
+                "RETURNING comment_id"
+            ),
+            {"comment_id": comment_id},
+        ).scalar_one_or_none()
+
+    return True, claimed_id is not None
+
+
 async def _process_claimed_comment(
     event: dict[str, Any],
     comment_id: str,
@@ -215,39 +266,29 @@ async def _process_claimed_comment(
         return
 
     account_id = event["instagram_account_id"]
-    if not account_id:
-        _log_webhook_diagnostic(
-            request_id,
-            event_index,
-            "account_lookup",
-            entry_id_state=_entry_id_state(account_id),
-            account_match="not_checked",
-        )
-        skip("missing_account_id")
-        return
-
-    account_statement = text(
-        "SELECT social_account_id, external_account_id, username, "
-        "access_token_encrypted, token_expires_at, granted_scopes "
-        "FROM public.social_accounts "
-        "WHERE platform = 'Instagram' AND status = 1 "
-        "AND external_account_id = :external_account_id"
-    )
-    with engine.connect() as connection:
-        account = connection.execute(
-            account_statement,
-            {"external_account_id": str(account_id)},
-        ).mappings().first()
+    account = _active_instagram_account(account_id)
 
     _log_webhook_diagnostic(
         request_id,
         event_index,
         "account_lookup",
         entry_id_state=_entry_id_state(account_id),
-        account_match="true" if account is not None else "false",
+        account_match=(
+            "true"
+            if account is not None
+            else (
+                "not_checked"
+                if _entry_id_state(account_id) != "nonzero"
+                else "false"
+            )
+        ),
     )
     if account is None:
-        skip("account_not_matched")
+        skip(
+            "missing_account_id"
+            if _entry_id_state(account_id) != "nonzero"
+            else "account_not_matched"
+        )
         return
 
     author_id = event.get("author_id") or event.get("from_id")
@@ -758,19 +799,47 @@ async def receive_instagram_webhook(
             )
             continue
 
-        # The unique comment ID makes this claim atomic across workers.
-        with engine.begin() as connection:
-            claimed_id = connection.execute(
-                text(
-                    "INSERT INTO public.instagram_processed_comments "
-                    "(comment_id, status) VALUES (:comment_id, 'processing') "
-                    "ON CONFLICT (comment_id) DO NOTHING "
-                    "RETURNING comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            ).scalar_one_or_none()
+        account_id = event.get("instagram_account_id")
+        entry_id_state = _entry_id_state(account_id)
+        if entry_id_state != "nonzero":
+            _log_webhook_diagnostic(
+                request_id,
+                event_index,
+                "account_validation",
+                entry_id_state=entry_id_state,
+                account_match="not_checked",
+            )
+            _log_webhook_diagnostic(
+                request_id,
+                event_index,
+                "claim",
+                claim_result="invalid_account_id",
+                worker_scheduled="false",
+            )
+            continue
 
-        if claimed_id is None:
+        account_matched, claimed = _claim_comment_for_active_account(
+            account_id,
+            str(comment_id),
+        )
+        _log_webhook_diagnostic(
+            request_id,
+            event_index,
+            "account_validation",
+            entry_id_state=entry_id_state,
+            account_match="true" if account_matched else "false",
+        )
+        if not account_matched:
+            _log_webhook_diagnostic(
+                request_id,
+                event_index,
+                "claim",
+                claim_result="account_not_matched",
+                worker_scheduled="false",
+            )
+            continue
+
+        if not claimed:
             _log_webhook_diagnostic(
                 request_id,
                 event_index,
