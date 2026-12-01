@@ -1,12 +1,18 @@
 """Business Manager team dashboard, scoped to the authenticated manager."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 
 from backend.auth import business_manager_user
+from backend.date_time import (
+    IST,
+    followup_schedule_marker_sql,
+    followup_schedule_range_sql,
+    timestamp_range_sql,
+)
 from backend.database import engine
 
 
@@ -57,26 +63,31 @@ _TEAM_MEMBERS = """
 """
 
 _PERSON_LEADS = """
-    SELECT team.user_id,
+    SELECT DISTINCT ON (team.user_id, lead_assignment.lead_id)
+           team.user_id,
            lead_assignment.lead_id,
-           MAX(lead_assignment.assigned_at) AS assigned_at
+           lead_assignment.id AS assignment_id,
+           lead_assignment.assigned_at
     FROM team_members AS team
     JOIN public.lead_assignments AS lead_assignment
       ON lead_assignment.user_id = team.user_id
      AND lead_assignment.unassigned_at IS NULL
     JOIN public.leads AS lead
       ON lead.lead_id = lead_assignment.lead_id
-    GROUP BY team.user_id, lead_assignment.lead_id
+    ORDER BY team.user_id, lead_assignment.lead_id,
+             lead_assignment.assigned_at DESC NULLS LAST,
+             lead_assignment.id DESC
 """
 
 _TEAM_LEADS = """
-    SELECT lead_id, MAX(assigned_at) AS assigned_at
+    SELECT DISTINCT ON (lead_id) lead_id, assignment_id, assigned_at
     FROM person_leads
-    GROUP BY lead_id
+    ORDER BY lead_id, assigned_at DESC NULLS LAST, assignment_id DESC
 """
 
 _LEAD_FACTS = """
     SELECT lead.lead_id,
+           lead.assignment_id,
            lead.assigned_at,
            EXISTS (
                SELECT 1
@@ -114,8 +125,7 @@ _SUMMARY_QUERY = text(
     SELECT (SELECT COUNT(*) FROM team_members) AS total_salespersons,
            COUNT(*) AS total_assigned_leads,
            COUNT(*) FILTER (
-               WHERE lead_facts.assigned_at >= :start_date
-                 AND lead_facts.assigned_at < :end_date
+               WHERE {timestamp_range_sql("public.lead_assignments", "lead_facts.assignment_id", "lead_facts.assigned_at", "assigned_at")}
            ) AS new_leads,
            COUNT(*) FILTER (WHERE NOT lead_facts.converted) AS pending_leads,
            COUNT(*) FILTER (WHERE lead_facts.converted) AS converted_leads,
@@ -193,28 +203,46 @@ _FOLLOWUP_STATS_QUERY = text(
     SELECT COUNT(*) FILTER (
                WHERE lower(status.name) NOT IN ('completed', 'cancelled')
                  AND lower(status.name) <> 'overdue'
-                 AND COALESCE(followup.f_next_datetime,
-                              followup.f_datetime) >= :now
+          AND CASE WHEN {followup_schedule_marker_sql()}
+              THEN EXTRACT(EPOCH FROM COALESCE(
+                  followup.f_next_datetime,
+                  followup.f_datetime
+              )) >= :standardized_now_epoch
+              ELSE COALESCE(followup.f_next_datetime,
+                            followup.f_datetime) >= :now
+          END
            ) AS pending,
            COUNT(*) FILTER (
                WHERE lower(status.name) NOT IN ('completed', 'cancelled')
                  AND (
                      lower(status.name) = 'overdue'
-                     OR COALESCE(followup.f_next_datetime,
-                                 followup.f_datetime) < :now
+                     OR CASE WHEN {followup_schedule_marker_sql()}
+                         THEN EXTRACT(EPOCH FROM COALESCE(
+                             followup.f_next_datetime,
+                             followup.f_datetime
+                         )) < :standardized_now_epoch
+                         ELSE COALESCE(followup.f_next_datetime,
+                                       followup.f_datetime) < :now
+                     END
                  )
            ) AS overdue,
            COUNT(*) FILTER (
                WHERE lower(status.name) = 'completed'
-                 AND followup.f_datetime >= :start_date
-                 AND followup.f_datetime < :end_date
+                 AND {timestamp_range_sql(
+                     "public.follow_ups",
+                     "followup.follow_id",
+                     "followup.f_datetime",
+                     "f_datetime",
+                 )}
            ) AS completed,
            COUNT(*) FILTER (
                WHERE lower(status.name) NOT IN ('completed', 'cancelled')
-                 AND COALESCE(followup.f_next_datetime,
-                              followup.f_datetime) >= :today_start
-                 AND COALESCE(followup.f_next_datetime,
-                              followup.f_datetime) < :tomorrow_start
+                 AND {followup_schedule_range_sql(
+                     "today_start",
+                     "tomorrow_start",
+                     "standardized_today_start_epoch",
+                     "standardized_tomorrow_start_epoch",
+                 )}
            ) AS today
     FROM team_leads AS lead
     JOIN public.follow_ups AS followup
@@ -239,10 +267,41 @@ _TODAY_FOLLOWUPS_QUERY = text(
            COALESCE(followup.f_next_datetime,
                     followup.f_datetime) AS scheduled_at,
            status.name AS status,
+           CASE
+               WHEN (
+                   followup.f_next_datetime IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM public.crm_timestamp_metadata AS timestamp_metadata
+                       WHERE timestamp_metadata.entity_name = 'public.follow_ups'
+                         AND timestamp_metadata.record_id = followup.follow_id::TEXT
+                         AND timestamp_metadata.field_name = 'f_next_datetime'
+                         AND timestamp_metadata.convention = 'utc-v1'
+                   )
+               ) OR (
+                   followup.f_next_datetime IS NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM public.crm_timestamp_metadata AS timestamp_metadata
+                       WHERE timestamp_metadata.entity_name = 'public.follow_ups'
+                         AND timestamp_metadata.record_id = followup.follow_id::TEXT
+                         AND timestamp_metadata.field_name = 'f_datetime'
+                         AND timestamp_metadata.convention = 'utc-v1'
+                   )
+               )
+               THEN jsonb_build_object('scheduled_at', 'utc-v1')
+               ELSE '{{}}'::JSONB
+           END AS timestamp_metadata,
            (
                lower(status.name) = 'overdue'
-               OR COALESCE(followup.f_next_datetime,
-                           followup.f_datetime) < :now
+               OR CASE WHEN {followup_schedule_marker_sql()}
+                   THEN EXTRACT(EPOCH FROM COALESCE(
+                       followup.f_next_datetime,
+                       followup.f_datetime
+                   )) < :standardized_now_epoch
+                   ELSE COALESCE(followup.f_next_datetime,
+                                 followup.f_datetime) < :now
+               END
            ) AS is_overdue,
            team_names.salesperson_id,
            team_names.salespersons
@@ -266,14 +325,20 @@ _TODAY_FOLLOWUPS_QUERY = text(
     ) AS team_names ON TRUE
     WHERE lower(status.name) NOT IN ('completed', 'cancelled')
       AND (
-          COALESCE(followup.f_next_datetime,
-                   followup.f_datetime) < :now
-          OR (
-              COALESCE(followup.f_next_datetime,
-                       followup.f_datetime) >= :today_start
-              AND COALESCE(followup.f_next_datetime,
-                           followup.f_datetime) < :tomorrow_start
-          )
+          CASE WHEN {followup_schedule_marker_sql()}
+              THEN EXTRACT(EPOCH FROM COALESCE(
+                  followup.f_next_datetime,
+                  followup.f_datetime
+              )) < :standardized_now_epoch
+              ELSE COALESCE(followup.f_next_datetime,
+                            followup.f_datetime) < :now
+          END
+          OR {followup_schedule_range_sql(
+              "today_start",
+              "tomorrow_start",
+              "standardized_today_start_epoch",
+              "standardized_tomorrow_start_epoch",
+          )}
       )
     ORDER BY is_overdue DESC, scheduled_at ASC, followup.follow_id ASC
     LIMIT 8
@@ -290,6 +355,26 @@ _TASKS_QUERY = text(
            task.status,
            task.created_at,
            task.completed_at,
+           jsonb_strip_nulls(jsonb_build_object(
+               'created_at',
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.tasks'
+                     AND timestamp_metadata.record_id = task.task_id::TEXT
+                     AND timestamp_metadata.field_name = 'created_at'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN 'utc-v1' END,
+               'completed_at',
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.tasks'
+                     AND timestamp_metadata.record_id = task.task_id::TEXT
+                     AND timestamp_metadata.field_name = 'completed_at'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN 'utc-v1' END
+           )) AS timestamp_metadata,
            task_type.name AS task_type_name,
            priority.name AS priority_name,
            assigned_names.salespersons
@@ -326,6 +411,7 @@ _ACTIVITIES_QUERY = text(
            activity.activity_type,
            activity.description,
            activity.created_at,
+           activity.timestamp_metadata,
            activity.lead_id,
            activity.task_id
     FROM (
@@ -338,6 +424,15 @@ _ACTIVITIES_QUERY = text(
                             concat('Lead #', lead.lead_id))
                ) AS description,
                notification.created_datetime AS created_at,
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.notification_table'
+                     AND timestamp_metadata.record_id = notification.n_id::TEXT
+                     AND timestamp_metadata.field_name = 'created_datetime'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN jsonb_build_object('created_at', 'utc-v1')
+                 ELSE '{{}}'::JSONB END AS timestamp_metadata,
                notification.lead_id,
                NULL::integer AS task_id
         FROM public.notification_table AS notification
@@ -365,6 +460,15 @@ _ACTIVITIES_QUERY = text(
                                concat('Lead #', lead.lead_id))
                ) AS description,
                notification.created_datetime AS created_at,
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.notification_table'
+                     AND timestamp_metadata.record_id = notification.n_id::TEXT
+                     AND timestamp_metadata.field_name = 'created_datetime'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN jsonb_build_object('created_at', 'utc-v1')
+                 ELSE '{{}}'::JSONB END AS timestamp_metadata,
                followup.f_lead_id AS lead_id,
                NULL::integer AS task_id
         FROM public.notification_table AS notification
@@ -390,6 +494,15 @@ _ACTIVITIES_QUERY = text(
                'task_assigned' AS activity_type,
                concat('Task assigned: ', task.title) AS description,
                notification.created_datetime AS created_at,
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.notification_table'
+                     AND timestamp_metadata.record_id = notification.n_id::TEXT
+                     AND timestamp_metadata.field_name = 'created_datetime'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN jsonb_build_object('created_at', 'utc-v1')
+                 ELSE '{{}}'::JSONB END AS timestamp_metadata,
                NULL::integer AS lead_id,
                task.task_id
         FROM public.notification_table AS notification
@@ -409,6 +522,15 @@ _ACTIVITIES_QUERY = text(
                'task_completed' AS activity_type,
                concat('Task completed: ', task.title) AS description,
                task.completed_at AS created_at,
+               CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM public.crm_timestamp_metadata AS timestamp_metadata
+                   WHERE timestamp_metadata.entity_name = 'public.tasks'
+                     AND timestamp_metadata.record_id = task.task_id::TEXT
+                     AND timestamp_metadata.field_name = 'completed_at'
+                     AND timestamp_metadata.convention = 'utc-v1'
+               ) THEN jsonb_build_object('created_at', 'utc-v1')
+                 ELSE '{{}}'::JSONB END AS timestamp_metadata,
                NULL::integer AS lead_id,
                task.task_id
         FROM public.tasks AS task
@@ -438,19 +560,51 @@ def business_manager_dashboard(
     ),
 ) -> dict[str, Any]:
     """Return dashboard records for this manager's active team only."""
-    now = datetime.now().replace(microsecond=0)
-    today = now.date()
-    start_date, end_date = _dashboard_period_bounds(period, today)
-    tomorrow_start = datetime.combine(today + timedelta(days=1), time.min)
-    recent_since = now - timedelta(days=30)
+    legacy_now = datetime.now().replace(microsecond=0)
+    ist_today = datetime.now(IST).date()
+    legacy_today = legacy_now.date()
+    start_date, end_date = _dashboard_period_bounds(period, legacy_today)
+    standardized_start, standardized_end = _dashboard_period_bounds(
+        period,
+        ist_today,
+    )
+    standardized_today_start = datetime.combine(
+        ist_today,
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
+    standardized_tomorrow_start = datetime.combine(
+        ist_today + timedelta(days=1),
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
+    utc_now = datetime.now(timezone.utc)
+    recent_since = legacy_now - timedelta(days=30)
     parameters = {
         "manager_id": int(user["user_id"]),
         "start_date": start_date,
         "end_date": end_date,
-        "now": now,
+        "standardized_start_epoch": (
+            standardized_start.replace(tzinfo=IST)
+            .astimezone(timezone.utc)
+            .timestamp()
+        ),
+        "standardized_end_epoch": (
+            standardized_end.replace(tzinfo=IST)
+            .astimezone(timezone.utc)
+            .timestamp()
+        ),
+        "now": legacy_now,
+        "standardized_now_epoch": utc_now.timestamp(),
         "recent_since": recent_since,
-        "today_start": datetime.combine(today, time.min),
-        "tomorrow_start": tomorrow_start,
+        "today_start": datetime.combine(legacy_today, time.min),
+        "tomorrow_start": datetime.combine(
+            legacy_today + timedelta(days=1),
+            time.min,
+        ),
+        "standardized_today_start_epoch": standardized_today_start.timestamp(),
+        "standardized_tomorrow_start_epoch":
+            standardized_tomorrow_start.timestamp(),
     }
 
     with engine.connect() as connection:

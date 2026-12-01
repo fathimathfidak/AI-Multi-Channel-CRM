@@ -1,0 +1,11 @@
+[Unit]
+Description=Run CRM Sales Person follow-up reminder checks
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=crm-follow-up-reminders.service
+
+[Install]
+WantedBy=timers.target

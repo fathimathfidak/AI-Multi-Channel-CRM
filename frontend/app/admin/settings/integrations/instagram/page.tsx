@@ -206,7 +206,7 @@ export default function InstagramIntegrationPage() {
                 <div className={styles.mediaInfo}>
                   <strong>{item.media_type || "Instagram media"}</strong>
                   <span>Media ID {item.media_id}</span>
-                  <span>{item.timestamp ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.timestamp)) : "Date unavailable"}</span>
+                  <span>{item.timestamp ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(new Date(item.timestamp)) : "Date unavailable"}</span>
                   {item.caption && <p>{item.caption}</p>}
                   {item.permalink && <a href={item.permalink} target="_blank" rel="noreferrer">Open on Instagram</a>}
                 </div>

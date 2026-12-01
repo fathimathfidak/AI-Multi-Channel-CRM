@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 import requests
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.auth import admin_user, business_manager_user, sales_person_user
@@ -20,6 +20,7 @@ from backend.config import (
     whatsapp_embedded_signup_enabled,
     whatsapp_graph_api_version,
 )
+from backend.date_time import attach_timestamp_metadata
 from backend.database import (
     business_manager_assignments_table,
     engine,
@@ -30,6 +31,9 @@ from backend.database import (
     users_table,
 )
 from backend.lead_filters import build_lead_filter_conditions
+from backend.lead_assignment import (
+    latest_active_assignment_user_id,
+)
 from backend.whatsapp_provider import (
     PROVIDER_MESSAGE_ID_PATTERN,
     confirmed_provider_message_id,
@@ -220,6 +224,7 @@ def _lead_response(row: Any) -> dict[str, Any]:
         "market_source_id": row["market_source_id"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "timestamp_metadata": row.get("timestamp_metadata", {}),
     }
 
 
@@ -977,7 +982,47 @@ def business_manager_me(
 @router.get("/business-manager/sales-persons")
 def business_manager_sales_persons(
     user: dict[str, Any] = Depends(business_manager_user),
-) -> dict[str, list[dict[str, Any]]]:
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=50),
+    search: str | None = Query(None, max_length=200),
+    status: str = Query("all", pattern="^(all|active|inactive)$"),
+) -> dict[str, Any]:
+    filters = [
+        business_manager_assignments_table.c.business_manager_id
+        == user["user_id"],
+        business_manager_assignments_table.c.unassigned_at.is_(None),
+        users_table.c.user_type_id == 3,
+    ]
+    if status == "active":
+        filters.append(users_table.c.status == 1)
+    elif status == "inactive":
+        filters.append(users_table.c.status.in_((0, 2)))
+    if search:
+        term = search.strip()
+        if term:
+            pattern = f"%{term}%"
+            search_filters = [
+                users_table.c.first_name.ilike(pattern, escape="\\"),
+                users_table.c.last_name.ilike(pattern, escape="\\"),
+                func.concat_ws(
+                    " ",
+                    users_table.c.first_name,
+                    users_table.c.last_name,
+                ).ilike(pattern, escape="\\"),
+                users_table.c.email.ilike(pattern, escape="\\"),
+                users_table.c.phone.ilike(pattern, escape="\\"),
+            ]
+            digits = re.sub(r"\D", "", term)
+            if digits:
+                search_filters.append(
+                    func.regexp_replace(
+                        users_table.c.phone,
+                        "[^0-9]",
+                        "",
+                        "g",
+                    ).ilike(f"%{digits}%", escape="\\")
+                )
+            filters.append(or_(*search_filters))
     statement = (
         select(users_table)
         .select_from(
@@ -988,17 +1033,27 @@ def business_manager_sales_persons(
                 == users_table.c.user_id,
             )
         )
-        .where(
-            business_manager_assignments_table.c.business_manager_id
-            == user["user_id"],
-            business_manager_assignments_table.c.unassigned_at.is_(None),
-            users_table.c.user_type_id == 3,
-            users_table.c.status == 1,
-        )
+        .where(*filters)
         .order_by(users_table.c.first_name, users_table.c.last_name)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    count_statement = (
+        select(func.count(users_table.c.user_id))
+        .select_from(
+            business_manager_assignments_table.join(
+                users_table,
+                business_manager_assignments_table.c.sales_person_id
+                == users_table.c.user_id,
+            )
+        )
+        .where(*filters)
     )
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
+        total_count = int(
+            connection.execute(count_statement).scalar_one()
+        )
         lead_rows = connection.execute(select(
             lead_assignments_table.c.user_id,
         ).where(
@@ -1014,7 +1069,13 @@ def business_manager_sales_persons(
                 "lead_count": lead_counts.get(row["user_id"], 0),
             }
             for row in rows
-        ]
+        ],
+        "current_page": page,
+        "page_size": page_size,
+        "total_count": total_count,
+        "total_pages": (total_count + page_size - 1) // page_size,
+        "has_next": page < (total_count + page_size - 1) // page_size,
+        "has_previous": page > 1 and total_count > 0,
     }
 
 
@@ -1070,6 +1131,12 @@ def business_manager_sales_person_leads(
             raise HTTPException(
                 status_code=404, detail="Sales Person not assigned")
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.leads",
+            rows,
+            "lead_id",
+        )
     return {"leads": [_lead_response(row) for row in rows]}
 
 
@@ -1121,6 +1188,9 @@ def sales_person_leads(
     assignment_filters = [
         lead_assignments_table.c.user_id == user["user_id"],
         lead_assignments_table.c.unassigned_at.is_(None),
+        latest_active_assignment_user_id(
+            leads_table.c.lead_id,
+        ) == user["user_id"],
         *filters,
     ]
     statement = (
@@ -1175,6 +1245,12 @@ def sales_person_leads(
     with engine.connect() as connection:
         total_count = int(connection.execute(count_statement).scalar_one())
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.leads",
+            rows,
+            "lead_id",
+        )
     total_pages = (total_count + page_size - 1) // page_size
     return {
         "leads": [
@@ -1268,6 +1344,23 @@ def sales_person_lead_whatsapp_conversations(
     lead_id: int,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, list[dict[str, Any]]]:
+    with engine.connect() as connection:
+        assigned = connection.execute(
+            text(
+                """
+                SELECT 1
+                FROM public.lead_assignments AS assignment
+                WHERE assignment.lead_id = :lead_id
+                  AND assignment.user_id = :sales_person_id
+                  AND assignment.unassigned_at IS NULL
+                LIMIT 1
+                """
+            ),
+            {"lead_id": lead_id, "sales_person_id": user["user_id"]},
+        ).first()
+    if assigned is None:
+        raise HTTPException(status_code=404, detail="Lead not assigned")
+
     if not whatsapp_embedded_signup_enabled():
         return {
             "conversations": [

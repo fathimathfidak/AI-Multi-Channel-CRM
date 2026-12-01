@@ -110,6 +110,28 @@ async function installApiMocks(
     if (path === "/sales-person/notifications") {
       return fulfillJson(route, { notifications: [], unread_count: 0 });
     }
+    if (path === "/staff/sales-person/leads/321/whatsapp-conversations") {
+      return fulfillJson(route, {
+        conversations: [
+          {
+            connection_id: null,
+            display_phone_number: null,
+            label: "Legacy WhatsApp number",
+            latest_message_at: null,
+          },
+        ],
+      });
+    }
+    if (path === "/staff/sales-person/leads/321/message-window") {
+      return fulfillJson(route, {
+        has_verified_inbound: true,
+        service_window_open: true,
+        globally_opted_out: false,
+      });
+    }
+    if (path === "/staff/sales-person/leads/321/whatsapp-templates") {
+      return fulfillJson(route, { templates: [] });
+    }
     if (path === "/staff/sales-person/leads/321/messages") {
       if (request.method() === "POST") {
         const body = request.postDataJSON() as Record<string, unknown>;

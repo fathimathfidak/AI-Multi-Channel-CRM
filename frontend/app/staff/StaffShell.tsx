@@ -4,6 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import AppSidebar from "../components/AppSidebar";
 import Footer from "../components/Footer";
+import {
+  formatISTDateTime,
+  formatLegacyDateTime,
+  isStandardizedTimestamp,
+  TimestampMetadata,
+} from "../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 
@@ -20,6 +26,7 @@ type Notification = {
   created_at: string;
   is_read: boolean;
   read_at: string | null;
+  timestamp_metadata?: TimestampMetadata;
 };
 type NotificationFilter = "all" | "unread";
 
@@ -207,7 +214,12 @@ export default function StaffShell({ role, children }: { role: Role; children: R
                             <span className="staff-notification-title">{notification.title}</span>
                             <span className="staff-notification-message">{notification.message}</span>
                             <time dateTime={notification.created_at}>
-                              {new Date(notification.created_at).toLocaleString()}
+                              {isStandardizedTimestamp(
+                                notification.timestamp_metadata,
+                                "created_at",
+                              )
+                                ? formatISTDateTime(notification.created_at)
+                                : formatLegacyDateTime(notification.created_at)}
                             </time>
                           </button>
                           <button

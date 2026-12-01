@@ -448,12 +448,10 @@ export default function AdminProducts() {
               <thead>
                 <tr>
                   <th>Image</th>
-                  <th>Product Name</th>
-                  <th>Category</th>
-                  <th>Product Code</th>
+                  <th>Product</th>
                   <th>Description</th>
                   <th>Cost Price</th>
-                  <th>Selling Price</th>
+                  <th>Sale Price</th>
                   <th>Tax</th>
                   <th>Discount</th>
                   <th>Status</th>
@@ -465,7 +463,7 @@ export default function AdminProducts() {
                 {products?.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={11}
+                      colSpan={9}
                       className={styles.empty}
                     >
                       No products available.
@@ -490,16 +488,12 @@ export default function AdminProducts() {
                         )}
                       </td>
 
-                      <td className="lead-name">
-                        {product.product_name}
-                      </td>
-
-                      <td>
-                        {product.category_title || "-"}
-                      </td>
-
-                      <td>
-                        {product.product_code || "-"}
+                      <td className={styles.productCell}>
+                        <strong className={styles.productName}>
+                          {product.product_name}
+                        </strong>
+                        <span>Code: {product.product_code || "-"}</span>
+                        <span>Category: {product.category_title || "-"}</span>
                       </td>
 
                       <td className={styles.description}>
@@ -544,58 +538,35 @@ export default function AdminProducts() {
                         <div className={styles.actions}>
                           <button
                             type="button"
-                            className="table-action"
+                            className={styles.iconButton}
                             disabled={isLoadingProduct}
                             onClick={() =>
                               editProduct(product.product_id)
                             }
+                            aria-label={`Edit ${product.product_name}`}
+                            title="Edit product"
                           >
-                            Edit
+                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M12 20h9" />
+                              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
+                            </svg>
                           </button>
 
                           <button
                             type="button"
-                            className="table-action"
+                            className={styles.iconButton}
                             onClick={() =>
                               deleteProduct(product.product_id)
                             }
+                            aria-label={`Delete ${product.product_name}`}
+                            title="Delete product"
                           >
-                            Delete
-                          </button>
-
-                          <button
-                            type="button"
-                            className="table-action"
-                            disabled={publishingId === product.product_id}
-                            title={
-                              facebookAccounts.find(
-                                (a) =>
-                                  a.social_account_id ===
-                                  selectedFacebookAccountId,
-                              )
-                                ? `Publish to ${facebookAccounts.find((a) => a.social_account_id === selectedFacebookAccountId)?.username}`
-                                : "Publish to Facebook (Select Page above)"
-                            }
-                            onClick={() =>
-                              publishToFacebook(product.product_id)
-                            }
-                          >
-                            {publishingId === product.product_id
-                              ? "Publishing..."
-                              : "Publish to Facebook"}
-                          </button>
-
-                          <button
-                            type="button"
-                            className="table-action"
-                            disabled={publishingInstagramId === product.product_id}
-                            onClick={() =>
-                              publishToInstagram(product.product_id)
-                            }
-                          >
-                            {publishingInstagramId === product.product_id
-                              ? "Publishing..."
-                              : "Publish to Instagram"}
+                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M3 6h18" />
+                              <path d="M8 6V4h8v2" />
+                              <path d="m19 6-1 14H6L5 6" />
+                              <path d="M10 11v5M14 11v5" />
+                            </svg>
                           </button>
                         </div>
                       </td>

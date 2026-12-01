@@ -2,6 +2,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import {
+  formatISTDateTime,
+  formatISTTime,
+  TimestampMetadata,
+} from "../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 
@@ -41,6 +46,7 @@ type DashboardData = {
       followup_type: string | null;
       scheduled_at: string;
       status: string;
+      timestamp_metadata?: TimestampMetadata;
       is_overdue: boolean;
       salesperson_id: number | null;
       salespersons: string | null;
@@ -56,6 +62,7 @@ type DashboardData = {
     task_type_name: string;
     priority_name: string;
     salespersons: string | null;
+    timestamp_metadata?: TimestampMetadata;
   }>;
   recent_activities: Array<{
     id: string;
@@ -64,6 +71,7 @@ type DashboardData = {
     created_at: string;
     lead_id: number | null;
     task_id: number | null;
+    timestamp_metadata?: TimestampMetadata;
   }>;
 };
 
@@ -84,14 +92,16 @@ function formatNumber(value: number) {
   return value.toLocaleString("en-IN");
 }
 
-function formatDateTime(value: string) {
+function formatDateTime(value: string, metadata?: TimestampMetadata) {
+  if (metadata?.created_at === "utc-v1") return formatISTDateTime(value);
   return new Intl.DateTimeFormat("en-IN", {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(new Date(value));
 }
 
-function formatTime(value: string) {
+function formatTime(value: string, metadata?: TimestampMetadata) {
+  if (metadata?.scheduled_at === "utc-v1") return formatISTTime(value);
   return new Intl.DateTimeFormat("en-IN", {
     hour: "numeric",
     minute: "2-digit",
@@ -99,7 +109,11 @@ function formatTime(value: string) {
 }
 
 function getLocalGreeting() {
-  const hour = new Date().getHours();
+  const hour = Number(new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    hourCycle: "h23",
+    timeZone: "Asia/Kolkata",
+  }).format(new Date()));
   if (hour >= 5 && hour < 12) return "Good Morning";
   if (hour >= 12 && hour < 17) return "Good Afternoon";
   if (hour >= 17 && hour < 21) return "Good Evening";
@@ -392,7 +406,7 @@ export default function BusinessManagerDashboard() {
                     {activity.activity_type === "task_completed" ? "✓" : "+"}
                   </span>
                   <span>{activity.description}</span>
-                  <time dateTime={activity.created_at}>{formatDateTime(activity.created_at)}</time>
+                  <time dateTime={activity.created_at}>{formatDateTime(activity.created_at, activity.timestamp_metadata)}</time>
                 </li>
               ))}
             </ul>
@@ -429,7 +443,7 @@ export default function BusinessManagerDashboard() {
                     <span>{followup.salespersons || "Team lead"}</span>
                   </a>
                   <span>{followup.followup_type || "Follow-up"}</span>
-                  <time dateTime={followup.scheduled_at}>{formatTime(followup.scheduled_at)}</time>
+                  <time dateTime={followup.scheduled_at}>{formatTime(followup.scheduled_at, followup.timestamp_metadata)}</time>
                   <span className={`bm-status-pill${followup.is_overdue ? " is-overdue" : ""}`}>
                     {followup.status}
                   </span>

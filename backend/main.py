@@ -62,6 +62,7 @@ from backend.whatsapp_embedded_signup import (
 from backend.company_reports import router as company_reports_router
 from backend.admin_dashboard import router as admin_dashboard_router
 from backend.email import router as email_router
+from backend.lead_details import router as lead_details_router
 from backend.routers.google_reviews import router as google_router
 from test_meta_lead import app as webhook_app
 
@@ -219,6 +220,7 @@ app.include_router(whatsapp_embedded_signup_router)
 app.include_router(company_reports_router)
 app.include_router(admin_dashboard_router)
 app.include_router(email_router)
+app.include_router(lead_details_router)
 app.include_router(google_router)
 
 @app.get("/health")

@@ -3,6 +3,11 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import AdminLayout from "../admin/layout";
+import {
+  formatISTDateTime,
+  parseApiDateTime,
+  TimestampMetadata,
+} from "../../lib/dateTime";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001";
 
@@ -16,6 +21,7 @@ interface Review {
   comment: string | null;
   review_created_at: string | null;
   synced_at: string;
+  timestamp_metadata?: TimestampMetadata;
 }
 
 interface ReviewsResponse {
@@ -88,8 +94,9 @@ function getInitials(name: string): string {
   return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
 }
 
-function formatSyncTime(dateStr: string): string {
+function formatSyncTime(dateStr: string, standardized = false): string {
   if (!dateStr) return "Recently";
+  if (standardized) return formatISTDateTime(dateStr);
   try {
     const date = new Date(dateStr);
     if (isNaN(date.getTime())) return dateStr;
@@ -325,8 +332,12 @@ function ReviewsContent() {
       .sort((a, b) => {
         if (sortBy === "highest") return b.star_rating - a.star_rating;
         if (sortBy === "lowest") return a.star_rating - b.star_rating;
-        const dateA = new Date(a.synced_at || a.review_created_at || 0).getTime();
-        const dateB = new Date(b.synced_at || b.review_created_at || 0).getTime();
+        const dateA = a.timestamp_metadata?.synced_at === "utc-v1"
+          ? parseApiDateTime(a.synced_at).getTime()
+          : new Date(a.synced_at || a.review_created_at || 0).getTime();
+        const dateB = b.timestamp_metadata?.synced_at === "utc-v1"
+          ? parseApiDateTime(b.synced_at).getTime()
+          : new Date(b.synced_at || b.review_created_at || 0).getTime();
         return dateB - dateA;
       });
   }, [reviews, ratingFilter, searchQuery, sortBy]);
@@ -799,7 +810,10 @@ function ReviewsContent() {
                   >
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
-                  <span>Synced: {formatSyncTime(review.synced_at)}</span>
+                  <span>Synced: {formatSyncTime(
+                    review.synced_at,
+                    review.timestamp_metadata?.synced_at === "utc-v1",
+                  )}</span>
                 </span>
 
                 <span className="text-slate-400 font-mono text-[10px]">

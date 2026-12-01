@@ -747,7 +747,8 @@ def map_instagram_media_to_product(
                 "UPDATE public.social_media_posts "
                 "SET product_id = :product_id, "
                 "social_account_id = :account_id, post_title = :title, "
-                "post_url = :url, status = 1, updated_at = CURRENT_TIMESTAMP "
+                "post_url = :url, status = 1, "
+                "updated_at = timezone('UTC', CURRENT_TIMESTAMP) "
                 "WHERE social_post_id = :post_id"
             ), {
                 "product_id": mapping.product_id,

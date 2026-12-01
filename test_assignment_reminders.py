@@ -51,181 +51,25 @@ class Result:
         return self.scalar
 
 
-class ReminderConnection:
-    def __init__(self, rows=None, assignment=None, insert_rowcount=1,
-                 fail_insert=False):
-        self.rows = rows or []
-        self.assignment = assignment or ACTIVE_ASSIGNMENT
-        self.insert_rowcount = insert_rowcount
-        self.fail_insert = fail_insert
-        self.statements = []
-        self.inserts = []
-        self.updates = []
+def test_assignment_reminder_worker_is_disabled(monkeypatch):
+    class UnexpectedEngine:
+        def begin(self):
+            raise AssertionError("Disabled reminders must not query the database")
 
-    def __enter__(self):
-        return self
+    monkeypatch.setattr(reminders, "engine", UnexpectedEngine(), raising=False)
 
-    def __exit__(self, *_args):
-        return False
-
-    def execute(self, statement):
-        self.statements.append(statement)
-        sql = str(statement)
-        if statement.is_insert:
-            self.inserts.append(statement)
-            if self.fail_insert:
-                raise RuntimeError("insert failed")
-            return Result(rowcount=self.insert_rowcount)
-        if statement.is_update:
-            self.updates.append(statement)
-            if "lead_assignment_reminders" in sql:
-                values = statement.compile().params
-                if values.get("status") == "delivered":
-                    self.rows = []
-            return Result()
-        if "notification_types" in sql:
-            return Result(scalar=4)
-        if "lead_assignment_reminders" in sql:
-            return Result(rows=self.rows)
-        if "lead_assignments" in sql:
-            return Result(rows=[self.assignment] if self.assignment else [])
-        raise AssertionError(f"Unexpected query: {sql}")
-
-
-class ReminderEngine:
-    def __init__(self, connection):
-        self.connection = connection
-
-    def begin(self):
-        return self.connection
-
-
-def test_job_creates_persistent_in_app_notification(monkeypatch):
-    connection = ReminderConnection(rows=[REMINDER_ROW])
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    result = reminders.run_assignment_reminders_job()
-
-    assert result == {
-        "due_reminders_checked": 1,
-        "notifications_created": 1,
+    assert reminders.run_assignment_reminders_job() == {
+        "due_reminders_checked": 0,
+        "notifications_created": 0,
         "already_created": 0,
         "reassigned_cancelled": 0,
     }
-    params = connection.inserts[0].compile().params
-    assert params["sales_person_id"] == 19
-    assert params["lead_id"] == 83
-    assert params["assignment_reminder_id"] == 54
-    assert params["type"] == 4
-    assert params["is_read"] is False
-    assert params["title"] == "Call the customer"
-    assert len(connection.updates) == 1
-    assert connection.updates[0].compile().params["status"] == "delivered"
-
-
-def test_second_stage_creates_email_message_notification(monkeypatch):
-    connection = ReminderConnection(
-        rows=[{**REMINDER_ROW, "stage_key": "email_message"}])
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    reminders.run_assignment_reminders_job()
-
-    params = connection.inserts[0].compile().params
-    assert params["title"] == "Email/message the customer"
-    assert params["message"] == (
-        "Email or message the customer about the assigned lead."
-    )
-
-
-def test_repeated_job_runs_do_not_create_a_second_notification(monkeypatch):
-    connection = ReminderConnection(rows=[REMINDER_ROW])
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    first = reminders.run_assignment_reminders_job()
-    second = reminders.run_assignment_reminders_job()
-
-    assert first["notifications_created"] == 1
-    assert second["due_reminders_checked"] == 0
-    assert len(connection.inserts) == 1
-
-
-def test_job_cancels_pending_stage_after_reassignment(monkeypatch):
-    connection = ReminderConnection(
-        rows=[REMINDER_ROW],
-        assignment={**ACTIVE_ASSIGNMENT, "unassigned_at": datetime(2026, 10, 26)},
-    )
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    result = reminders.run_assignment_reminders_job()
-
-    assert result["reassigned_cancelled"] == 1
-    assert connection.inserts == []
-    assert connection.updates[0].compile().params["status"] == "cancelled"
-
-
-def test_job_cancels_pending_stage_for_inactive_salesperson(monkeypatch):
-    connection = ReminderConnection(
-        rows=[REMINDER_ROW],
-        assignment={**ACTIVE_ASSIGNMENT, "sales_person_status": 0},
-    )
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    result = reminders.run_assignment_reminders_job()
-
-    assert result["reassigned_cancelled"] == 1
-    assert connection.inserts == []
-    assert connection.updates[0].compile().params["status"] == "cancelled"
-
-
-def test_job_cancels_pending_stage_for_superseded_active_assignment(monkeypatch):
-    connection = ReminderConnection(
-        rows=[REMINDER_ROW],
-        assignment={**ACTIVE_ASSIGNMENT, "current_assignment_id": 13},
-    )
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    result = reminders.run_assignment_reminders_job()
-
-    assert result["reassigned_cancelled"] == 1
-    assert connection.inserts == []
-
-
-def test_unique_conflict_is_treated_as_already_created(monkeypatch):
-    connection = ReminderConnection(rows=[REMINDER_ROW], insert_rowcount=0)
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    result = reminders.run_assignment_reminders_job()
-
-    assert result["already_created"] == 1
-    assert connection.updates[0].compile().params["status"] == "delivered"
-    assert "ON CONFLICT (assignment_reminder_id) DO NOTHING" in str(
-        connection.inserts[0]
-    )
-
-
-def test_due_claim_skips_rows_locked_by_another_worker():
-    statement = reminders._due_reminders_statement()
-    assert statement._for_update_arg.skip_locked is True
-    assert "CURRENT_TIMESTAMP" in str(statement)
-    assert "status = :status_1" in str(statement)
 
 
 def test_assignment_is_locked_while_reassignment_is_checked():
     statement = reminders._assignment_statement(12)
     assert statement._for_update_arg is not None
     assert "FOR UPDATE" in str(statement)
-
-
-def test_failed_notification_insert_propagates_for_job_retry(monkeypatch):
-    connection = ReminderConnection(rows=[REMINDER_ROW], fail_insert=True)
-    monkeypatch.setattr(reminders, "engine", ReminderEngine(connection))
-
-    try:
-        reminders.run_assignment_reminders_job()
-    except RuntimeError as error:
-        assert str(error) == "insert failed"
-    else:
-        raise AssertionError("The failed insert must not be reported as success")
 
 
 def test_schema_uses_unique_stage_and_notification_keys():
@@ -239,31 +83,6 @@ def test_schema_uses_unique_stage_and_notification_keys():
     assert "MAX(id)::bigint" in migration
     assert "FROM public.notification_types_id_seq" in migration
     assert "ON CONFLICT (name) DO NOTHING" in migration
-
-
-def test_intervals_are_configurable_and_validated(monkeypatch):
-    from backend.config import assignment_reminder_intervals
-
-    monkeypatch.setenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "1440")
-    monkeypatch.setenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", "2880")
-    assert assignment_reminder_intervals() == (1440, 2880)
-
-    monkeypatch.setenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "0")
-    try:
-        assignment_reminder_intervals()
-    except RuntimeError as error:
-        assert "positive integers" in str(error)
-    else:
-        raise AssertionError("Zero-minute intervals must be rejected")
-
-
-def test_production_interval_defaults(monkeypatch):
-    monkeypatch.delenv("ASSIGNMENT_CALL_REMINDER_MINUTES", raising=False)
-    monkeypatch.delenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", raising=False)
-
-    from backend.config import assignment_reminder_intervals
-
-    assert assignment_reminder_intervals() == (1440, 2880)
 
 
 def test_rescheduler_target_confirmation_excludes_credentials():
@@ -281,7 +100,8 @@ def test_rescheduler_target_confirmation_excludes_credentials():
     ],
 )
 def test_rescheduler_apply_requires_matching_target(monkeypatch, arguments):
-    monkeypatch.setattr(sys, "argv", ["reschedule_assignment_reminders", *arguments])
+    monkeypatch.setattr(
+        sys, "argv", ["reschedule_assignment_reminders", *arguments])
     with pytest.raises(SystemExit) as error:
         rescheduler.main()
     assert error.value.code == 2
@@ -351,7 +171,8 @@ def test_registration_preview_has_boot_and_explicit_daily_minute_schedule():
     result = preview_task_xml()
 
     assert result.returncode == 0, result.stderr
-    namespace = {"task": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    namespace = {
+        "task": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
     task = ET.fromstring(result.stdout)
     boot_trigger = task.find("task:Triggers/task:BootTrigger", namespace)
     calendar_trigger = task.find(
@@ -406,7 +227,8 @@ def test_registration_preview_calculates_boundary_after_simulated_delay():
     result = preview_task_xml(delay_seconds=delay_seconds)
 
     assert result.returncode == 0, result.stderr
-    namespace = {"task": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    namespace = {
+        "task": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
     task = ET.fromstring(result.stdout)
     boundary_text = task.findtext(
         "task:Triggers/task:CalendarTrigger/task:StartBoundary",
@@ -531,7 +353,8 @@ class RescheduleConnection:
             assignment = self.assignments.get(assignment_id)
             return Result(rows=[assignment] if assignment else [])
         if "notification_table" in sql:
-            reminder_id = statement.compile().params["assignment_reminder_id_1"]
+            reminder_id = statement.compile(
+            ).params["assignment_reminder_id_1"]
             return Result(row=(reminder_id,) if reminder_id in self.notification_ids else None)
         raise AssertionError(f"Unexpected query: {sql}")
 
@@ -559,8 +382,6 @@ def test_pending_reminders_reschedule_from_original_assignment_time(monkeypatch)
     ]
     connection = RescheduleConnection(rows)
     monkeypatch.setattr(rescheduler, "engine", RescheduleEngine(connection))
-    monkeypatch.setenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "5")
-    monkeypatch.setenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", "10")
 
     report = rescheduler.reschedule_pending_reminders(apply_changes=True)
 

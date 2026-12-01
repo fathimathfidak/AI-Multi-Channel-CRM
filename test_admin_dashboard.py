@@ -160,11 +160,14 @@ def test_get_dashboard_data_uses_existing_relationships_and_real_aggregates(monk
     assert "join public.sale_status as status on status.id = s.sale_status" in pipeline_query
     assert "l.created_at >= :start_date" in pipeline_query
     assert "s.created_at >= :start_date" in pipeline_query
-    assert test_engine.connection.executed_parameters[pipeline_index] == {
+    parameters = test_engine.connection.executed_parameters[pipeline_index]
+    assert parameters == {
         "start_date": admin_dashboard.datetime.fromisoformat(
             dashboard["period"]["start_date"]
         ),
         "end_date": admin_dashboard.datetime.fromisoformat(dashboard["period"]["end_date"]),
+        "standardized_start_epoch": 1767205800.0,
+        "standardized_end_epoch": 1798741800.0,
     }
 
 
@@ -260,6 +263,8 @@ def test_month_analytics_share_selected_date_bounds(monkeypatch):
     expected_parameters = {
         "start_date": admin_dashboard.datetime(2024, 2, 1),
         "end_date": admin_dashboard.datetime(2024, 3, 1),
+        "standardized_start_epoch": 1706725800.0,
+        "standardized_end_epoch": 1709231400.0,
     }
     assert dashboard["period"]["start_date"] == "2024-02-01T00:00:00"
     assert dashboard["period"]["end_date"] == "2024-03-01T00:00:00"
@@ -288,15 +293,14 @@ def test_month_analytics_share_selected_date_bounds(monkeypatch):
         query for query in test_engine.connection.executed_queries
         if "/* summary */" in query
     )
-    assert "from public.users where user_type_id = 3 and created_at >= :start_date" in " ".join(
-        summary_query.split()
-    )
-    assert "from public.users where user_type_id = 2 and created_at >= :start_date" in " ".join(
-        summary_query.split()
-    )
-    assert "from public.products where created_at >= :start_date" in " ".join(
-        summary_query.split()
-    )
+    normalized_summary_query = " ".join(summary_query.split())
+    assert "from public.users as person where person.user_type_id = 3" in normalized_summary_query
+    assert "person.created_at >= :start_date" in normalized_summary_query
+    assert "person.created_at < :end_date" in normalized_summary_query
+    assert "from public.users as person where person.user_type_id = 2" in normalized_summary_query
+    assert "from public.products as product" in normalized_summary_query
+    assert "product.created_at >= :start_date" in normalized_summary_query
+    assert "product.created_at < :end_date" in normalized_summary_query
 
     conversion_query = next(
         query for query in test_engine.connection.executed_queries

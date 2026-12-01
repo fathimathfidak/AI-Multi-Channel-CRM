@@ -8,6 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from backend.auth import admin_user
+from backend.date_time import (
+    attach_timestamp_metadata,
+    opt_in_utc_timestamp_metadata,
+)
 from backend.database import engine
 
 
@@ -58,6 +62,12 @@ def list_social_media_posts(
     )
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.social_media_posts",
+            rows,
+            "social_post_id",
+        )
     return {"social_media_posts": [dict(row) for row in rows]}
 
 
@@ -96,6 +106,12 @@ def create_social_media_post(
                 text(_post_query("WHERE p.social_post_id = :social_post_id")),
                 {"social_post_id": created["social_post_id"]},
             ).mappings().first()
+            row = attach_timestamp_metadata(
+                connection,
+                "public.social_media_posts",
+                [row],
+                "social_post_id",
+            )[0] if row is not None else None
     except IntegrityError as error:
         raise HTTPException(
             status_code=409,
@@ -119,6 +135,12 @@ def get_social_media_post(
         row = connection.execute(
             statement, {"social_post_id": social_post_id}
         ).mappings().first()
+        row = attach_timestamp_metadata(
+            connection,
+            "public.social_media_posts",
+            [row],
+            "social_post_id",
+        )[0] if row is not None else None
     if row is None:
         raise HTTPException(
             status_code=404, detail="Social media post not found")
@@ -147,12 +169,13 @@ def update_social_media_post(
         "SET product_id = :product_id, platform = :platform, "
         "external_post_id = :external_post_id, post_title = :post_title, "
         "post_url = :post_url, status = :status, "
-        "updated_at = CURRENT_TIMESTAMP "
+        "updated_at = timezone('UTC', CURRENT_TIMESTAMP) "
         "WHERE social_post_id = :social_post_id "
         "RETURNING social_post_id"
     )
     try:
         with engine.begin() as connection:
+            opt_in_utc_timestamp_metadata(connection)
             updated = connection.execute(
                 statement, values
             ).mappings().first()
@@ -164,6 +187,12 @@ def update_social_media_post(
                 text(_post_query("WHERE p.social_post_id = :social_post_id")),
                 {"social_post_id": social_post_id},
             ).mappings().first()
+            row = attach_timestamp_metadata(
+                connection,
+                "public.social_media_posts",
+                [row],
+                "social_post_id",
+            )[0] if row is not None else None
     except IntegrityError as error:
         raise HTTPException(
             status_code=409,

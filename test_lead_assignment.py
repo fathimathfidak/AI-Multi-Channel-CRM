@@ -15,10 +15,17 @@ class AssignmentCursor:
     arrival_sequence = 0
     assignment_id_sequence = 0
 
-    def __init__(self, lead_id, records, fail_notification=False):
+    def __init__(
+        self,
+        lead_id,
+        records,
+        fail_notification=False,
+        fail_assignee_sync=False,
+    ):
         self.lead_id = lead_id
         self.records = records
         self.fail_notification = fail_notification
+        self.fail_assignee_sync = fail_assignee_sync
         self.rowcount = 1
         self.queries = []
         self.has_result = False
@@ -75,8 +82,6 @@ class AssignmentCursor:
             if self.fail_notification:
                 raise RuntimeError("notification insert failed")
             self.records.append(("notification", params))
-        elif "INSERT INTO public.lead_assignment_reminders" in query:
-            self.records.append(("reminder_schedule", params))
         elif "UPDATE public.notification_table" in query:
             update_values = params
             for index, (kind, stored_params) in enumerate(self.records):
@@ -87,6 +92,11 @@ class AssignmentCursor:
                     })
         elif "INSERT INTO public.lead_assignments" in query:
             self.records.append(("assignment", params))
+        elif "UPDATE public.leads" in query:
+            if self.fail_assignee_sync:
+                raise RuntimeError("lead assignee update failed")
+            self.rowcount = 1
+            self.records.append(("lead_assignee_sync", params))
 
     def fetchone(self):
         if self.has_result:
@@ -100,10 +110,20 @@ class AssignmentCursor:
 
 
 class AssignmentConnection:
-    def __init__(self, lead_id, records, fail_notification=False):
+    def __init__(
+        self,
+        lead_id,
+        records,
+        fail_notification=False,
+        fail_assignee_sync=False,
+    ):
         self.cursor_instance = AssignmentCursor(
-            lead_id, records, fail_notification
+            lead_id,
+            records,
+            fail_notification,
+            fail_assignee_sync,
         )
+        self.records_snapshot = list(records)
         self.commits = 0
         self.rollbacks = 0
 
@@ -121,6 +141,7 @@ class AssignmentConnection:
 
     def rollback(self):
         self.rollbacks += 1
+        self.cursor_instance.records[:] = self.records_snapshot
 
 
 def lead_data(lead_id):
@@ -292,8 +313,6 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
     monkeypatch,
 ):
     reset_assignment_sequence_state()
-    monkeypatch.setenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "1440")
-    monkeypatch.setenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", "2880")
     records = []
     connection = AssignmentConnection(1, records)
     monkeypatch.setattr(module.psycopg, "connect",
@@ -305,6 +324,8 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
 
     assignment = next(
         params for kind, params in records if kind == "assignment")
+    assignee_sync = next(
+        params for kind, params in records if kind == "lead_assignee_sync")
     notification = next(
         params for kind, params in records if kind == "notification"
     )
@@ -329,30 +350,49 @@ def test_assignment_uses_round_robin_type_and_creates_notification(
     assert sequence_sql == "\n        SELECT nextval('public.lead_arrival_rotation_seq')\n        "
     assert assignment["lead_id"] == 1
     assert assignment["user_id"] == 2
+    assert assignee_sync == {"lead_id": 1, "user_id": 2}
     assert "assigned_type_id" in assignment_sql
-    assert "VALUES (%(id)s, %(lead_id)s, %(user_id)s, 2" in assignment_sql
+    normalized_assignment_sql = " ".join(assignment_sql.split())
+    assert (
+        "VALUES ( %(id)s, %(lead_id)s, %(user_id)s, 2,"
+        in normalized_assignment_sql
+    )
+    assert "timezone('UTC', CURRENT_TIMESTAMP)" in assignment_sql
     assert notification["sales_person_id"] == 2
     assert notification["lead_id"] == 1
     assert "'New Lead Assigned'" in notification_sql
     assert "You have 1 new lead assigned to you." in notification_sql
     assert "FALSE" in notification_sql
-    reminder_schedule = next(
-        params for kind, params in records if kind == "reminder_schedule"
+    assert not any(
+        "lead_assignment_reminders" in query
+        for query, _params in connection.cursor_instance.queries
     )
-    reminder_sql = next(
-        query for query, _params in connection.cursor_instance.queries
-        if "INSERT INTO public.lead_assignment_reminders" in query
-    )
-    assert reminder_schedule == {
-        "assignment_id": 1,
-        "call_minutes": 1440,
-        "message_minutes": 2880,
-    }
-    assert "assignment.assigned_at" in reminder_sql
-    assert "'call'" in reminder_sql
-    assert "'email_message'" in reminder_sql
-    assert "ON CONFLICT (assignment_id, stage_key) DO NOTHING" in reminder_sql
     assert connection.commits == 1
+
+
+def test_assignee_sync_failure_rolls_back_new_assignment(monkeypatch):
+    reset_assignment_sequence_state()
+    records = []
+    connection = AssignmentConnection(
+        1,
+        records,
+        fail_assignee_sync=True,
+    )
+    monkeypatch.setattr(
+        module.psycopg,
+        "connect",
+        lambda **_kwargs: connection,
+    )
+
+    with pytest.raises(RuntimeError, match="lead assignee update failed"):
+        module.save_crm_lead_with_password(lead_data(1), "unused-password")
+
+    assert not any(
+        kind in {"assignment", "lead_assignee_sync"}
+        for kind, _ in records
+    )
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
 
 
 def test_notification_failure_rolls_back_transaction(monkeypatch):
@@ -364,6 +404,10 @@ def test_notification_failure_rolls_back_transaction(monkeypatch):
     with pytest.raises(RuntimeError, match="notification insert failed"):
         module.save_crm_lead_with_password(lead_data(1), "unused-password")
 
-    assert any(kind == "assignment" for kind, _params in records)
+    assert not records
+    assert any(
+        "INSERT INTO public.lead_assignments" in query
+        for query, _params in connection.cursor_instance.queries
+    )
     assert connection.commits == 0
     assert connection.rollbacks == 1

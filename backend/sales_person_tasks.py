@@ -8,6 +8,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select, text, update
 
 from backend.auth import sales_person_user
+from backend.date_time import (
+    IST,
+    attach_timestamp_metadata,
+    followup_schedule_marker_sql,
+    followup_schedule_range_sql,
+    opt_in_utc_timestamp_metadata,
+    timestamp_marker_sql,
+    timestamp_range_sql,
+    utc_now_naive,
+)
 from backend.database import (
     engine,
     notification_table,
@@ -88,26 +98,46 @@ def sales_person_dashboard(
     ),
 ) -> dict[str, Any]:
     """Return dashboard data scoped to the authenticated salesperson."""
-    now = datetime.now().replace(microsecond=0)
-    today = now.date()
-    start_date, end_date = _dashboard_period_bounds(period, today)
-    tomorrow_start = datetime.combine(today + timedelta(days=1), time.min)
-    recent_since = now - timedelta(days=30)
+    legacy_now = datetime.now().replace(microsecond=0)
+    ist_today = datetime.now(IST).date()
+    legacy_today = legacy_now.date()
+    start_date, end_date = _dashboard_period_bounds(period, legacy_today)
+    standardized_start, standardized_end = _dashboard_period_bounds(
+        period,
+        ist_today,
+    )
+    standardized_today_start = datetime.combine(
+        ist_today,
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
+    standardized_tomorrow_start = datetime.combine(
+        ist_today + timedelta(days=1),
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
+    utc_now = datetime.now(timezone.utc)
+    recent_since = legacy_now - timedelta(days=30)
     sales_person_id = int(user["user_id"])
 
     summary_query = text(
-        """
+        f"""
         /* salesperson_dashboard_summary */
         WITH my_leads AS (
-            SELECT assignment.lead_id,
-                   MAX(assignment.assigned_at) AS assigned_at
+            SELECT DISTINCT ON (assignment.lead_id)
+                   assignment.lead_id,
+                   assignment.id AS assignment_id,
+                   assignment.assigned_at
             FROM public.lead_assignments AS assignment
             WHERE assignment.user_id = :sales_person_id
               AND assignment.unassigned_at IS NULL
-            GROUP BY assignment.lead_id
+            ORDER BY assignment.lead_id,
+                     assignment.assigned_at DESC NULLS LAST,
+                     assignment.id DESC
         ),
         categorized AS (
             SELECT my_leads.lead_id,
+                   my_leads.assignment_id,
                    my_leads.assigned_at,
                    EXISTS (
                        SELECT 1
@@ -118,8 +148,12 @@ def sales_person_dashboard(
         )
         SELECT COUNT(*) AS total_leads,
                COUNT(*) FILTER (
-                   WHERE assigned_at >= :start_date
-                     AND assigned_at < :end_date
+            WHERE {timestamp_range_sql(
+                "public.lead_assignments",
+                "categorized.assignment_id",
+                "categorized.assigned_at",
+                "assigned_at",
+            )}
                ) AS new_leads,
                COUNT(*) FILTER (WHERE is_converted) AS converted_leads,
                COUNT(*) FILTER (WHERE NOT is_converted) AS pending_leads
@@ -127,33 +161,51 @@ def sales_person_dashboard(
         """
     )
     followup_stats_query = text(
-        """
+        f"""
         /* salesperson_dashboard_followup_stats */
         SELECT COUNT(*) FILTER (
                    WHERE lower(status.name) NOT IN ('completed', 'cancelled')
                      AND lower(status.name) <> 'overdue'
-                     AND COALESCE(followup.f_next_datetime,
-                                  followup.f_datetime) >= :now
+                     AND CASE WHEN {followup_schedule_marker_sql()}
+                         THEN EXTRACT(EPOCH FROM COALESCE(
+                             followup.f_next_datetime,
+                             followup.f_datetime
+                         )) >= :standardized_now_epoch
+                         ELSE COALESCE(followup.f_next_datetime,
+                                       followup.f_datetime) >= :now
+                     END
                ) AS pending,
                COUNT(*) FILTER (
                    WHERE lower(status.name) NOT IN ('completed', 'cancelled')
                      AND (
                          lower(status.name) = 'overdue'
-                         OR COALESCE(followup.f_next_datetime,
-                                     followup.f_datetime) < :now
+                         OR CASE WHEN {followup_schedule_marker_sql()}
+                             THEN EXTRACT(EPOCH FROM COALESCE(
+                                 followup.f_next_datetime,
+                                 followup.f_datetime
+                             )) < :standardized_now_epoch
+                             ELSE COALESCE(followup.f_next_datetime,
+                                           followup.f_datetime) < :now
+                         END
                      )
                ) AS overdue,
                COUNT(*) FILTER (
                    WHERE lower(status.name) = 'completed'
-                     AND followup.f_datetime >= :start_date
-                     AND followup.f_datetime < :end_date
+                     AND {timestamp_range_sql(
+                         "public.follow_ups",
+                         "followup.follow_id",
+                         "followup.f_datetime",
+                         "f_datetime",
+                     )}
                ) AS completed,
                COUNT(*) FILTER (
                    WHERE lower(status.name) NOT IN ('completed', 'cancelled')
-                     AND COALESCE(followup.f_next_datetime,
-                                  followup.f_datetime) >= :today_start
-                     AND COALESCE(followup.f_next_datetime,
-                                  followup.f_datetime) < :tomorrow_start
+                     AND {followup_schedule_range_sql(
+                         "today_start",
+                         "tomorrow_start",
+                         "standardized_today_start_epoch",
+                         "standardized_tomorrow_start_epoch",
+                     )}
                ) AS today
         FROM public.follow_ups AS followup
         JOIN public.follow_up_status AS status
@@ -168,7 +220,7 @@ def sales_person_dashboard(
         """
     )
     today_followups_query = text(
-        """
+        f"""
         /* salesperson_dashboard_today_followups */
         SELECT followup.follow_id,
                followup.f_lead_id AS lead_id,
@@ -179,17 +231,27 @@ def sales_person_dashboard(
                COALESCE(followup.f_next_datetime,
                         followup.f_datetime) AS scheduled_at,
                status.name AS status,
+               CASE WHEN {followup_schedule_marker_sql()}
+                   THEN jsonb_build_object('scheduled_at', 'utc-v1')
+                   ELSE '{{}}'::JSONB
+               END AS timestamp_metadata,
                (
                    lower(status.name) = 'overdue'
-                   OR COALESCE(followup.f_next_datetime,
-                               followup.f_datetime) < :now
+                   OR CASE WHEN {followup_schedule_marker_sql()}
+                       THEN EXTRACT(EPOCH FROM COALESCE(
+                           followup.f_next_datetime,
+                           followup.f_datetime
+                       )) < :standardized_now_epoch
+                       ELSE COALESCE(followup.f_next_datetime,
+                                     followup.f_datetime) < :now
+                   END
                ) AS is_overdue,
-               (
-                   COALESCE(followup.f_next_datetime,
-                            followup.f_datetime) >= :today_start
-                   AND COALESCE(followup.f_next_datetime,
-                                followup.f_datetime) < :tomorrow_start
-               ) AS is_today
+               {followup_schedule_range_sql(
+                   "today_start",
+                   "tomorrow_start",
+                   "standardized_today_start_epoch",
+                   "standardized_tomorrow_start_epoch",
+               )} AS is_today
         FROM public.follow_ups AS followup
         JOIN public.follow_up_status AS status
           ON status.follow_up_status_id = followup.f_status
@@ -206,27 +268,41 @@ def sales_person_dashboard(
                 AND assignment.unassigned_at IS NULL
           )
           AND (
-              COALESCE(followup.f_next_datetime,
-                       followup.f_datetime) < :now
-              OR (
-                  COALESCE(followup.f_next_datetime,
-                           followup.f_datetime) >= :today_start
-                  AND COALESCE(followup.f_next_datetime,
-                               followup.f_datetime) < :tomorrow_start
-              )
+              CASE WHEN {followup_schedule_marker_sql()}
+                  THEN EXTRACT(EPOCH FROM COALESCE(
+                      followup.f_next_datetime,
+                      followup.f_datetime
+                  )) < :standardized_now_epoch
+                  ELSE COALESCE(followup.f_next_datetime,
+                                followup.f_datetime) < :now
+              END
+              OR {followup_schedule_range_sql(
+                  "today_start",
+                  "tomorrow_start",
+                  "standardized_today_start_epoch",
+                  "standardized_tomorrow_start_epoch",
+              )}
           )
         ORDER BY is_overdue DESC, scheduled_at ASC, followup.follow_id ASC
         LIMIT 8
         """
     )
     pending_tasks_query = text(
-        """
+        f"""
         /* salesperson_dashboard_pending_tasks */
         SELECT task.task_id,
                task.title,
                task.description,
                task.status,
                task.created_at,
+               jsonb_strip_nulls(jsonb_build_object(
+                   'created_at',
+                   CASE WHEN {timestamp_marker_sql(
+                       "public.tasks",
+                       "task.task_id",
+                       "created_at",
+                   )} THEN 'utc-v1' END
+               )) AS timestamp_metadata,
                task_type.name AS task_type_name,
                priority.name AS priority_name
         FROM public.tasks AS task
@@ -241,12 +317,13 @@ def sales_person_dashboard(
         """
     )
     activities_query = text(
-        """
+        f"""
         /* salesperson_dashboard_recent_activities */
         SELECT activity.id,
                activity.activity_type,
                activity.description,
                activity.created_at,
+               activity.timestamp_metadata,
                activity.lead_id,
                activity.task_id
         FROM (
@@ -259,6 +336,12 @@ def sales_person_dashboard(
                                 concat('Lead #', lead.lead_id))
                    ) AS description,
                    notification.created_datetime AS created_at,
+                   CASE WHEN {timestamp_marker_sql(
+                       "public.notification_table",
+                       "notification.n_id",
+                       "created_datetime",
+                   )} THEN jsonb_build_object('created_at', 'utc-v1')
+                     ELSE '{{}}'::JSONB END AS timestamp_metadata,
                    notification.lead_id,
                    NULL::integer AS task_id
             FROM public.notification_table AS notification
@@ -274,6 +357,12 @@ def sales_person_dashboard(
                    'task_assigned' AS activity_type,
                    concat('New task assigned: ', task.title) AS description,
                    notification.created_datetime AS created_at,
+                   CASE WHEN {timestamp_marker_sql(
+                       "public.notification_table",
+                       "notification.n_id",
+                       "created_datetime",
+                   )} THEN jsonb_build_object('created_at', 'utc-v1')
+                     ELSE '{{}}'::JSONB END AS timestamp_metadata,
                    NULL::integer AS lead_id,
                    task.task_id
             FROM public.notification_table AS notification
@@ -290,6 +379,12 @@ def sales_person_dashboard(
                    'task_completed' AS activity_type,
                    concat('Task completed: ', task.title) AS description,
                    task.completed_at AS created_at,
+                   CASE WHEN {timestamp_marker_sql(
+                       "public.tasks",
+                       "task.task_id",
+                       "completed_at",
+                   )} THEN jsonb_build_object('created_at', 'utc-v1')
+                     ELSE '{{}}'::JSONB END AS timestamp_metadata,
                    NULL::integer AS lead_id,
                    task.task_id
             FROM public.tasks AS task
@@ -306,9 +401,26 @@ def sales_person_dashboard(
         "sales_person_id": sales_person_id,
         "start_date": start_date,
         "end_date": end_date,
-        "now": now,
-        "today_start": datetime.combine(today, time.min),
-        "tomorrow_start": tomorrow_start,
+        "standardized_start_epoch": (
+            standardized_start.replace(tzinfo=IST)
+            .astimezone(timezone.utc)
+            .timestamp()
+        ),
+        "standardized_end_epoch": (
+            standardized_end.replace(tzinfo=IST)
+            .astimezone(timezone.utc)
+            .timestamp()
+        ),
+        "now": legacy_now,
+        "standardized_now_epoch": utc_now.timestamp(),
+        "today_start": datetime.combine(legacy_today, time.min),
+        "tomorrow_start": datetime.combine(
+            legacy_today + timedelta(days=1),
+            time.min,
+        ),
+        "standardized_today_start_epoch": standardized_today_start.timestamp(),
+        "standardized_tomorrow_start_epoch":
+            standardized_tomorrow_start.timestamp(),
         "recent_since": recent_since,
     }
 
@@ -392,6 +504,7 @@ def _task_response(connection: Any, row: Any) -> dict[str, Any]:
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
         "assigned_to_name": _assigned_to_name(connection, assigned_to),
+        "timestamp_metadata": row.get("timestamp_metadata", {}),
     }
 
 
@@ -406,6 +519,7 @@ def _notification_response(row: Any) -> dict[str, Any]:
         "created_at": row["created_datetime"],
         "is_read": row["is_read"],
         "read_at": row.get("read_at"),
+        "timestamp_metadata": row.get("timestamp_metadata", {}),
     }
     if "follow_up_id" in row:
         response["follow_up_id"] = row["follow_up_id"]
@@ -419,6 +533,12 @@ def list_tasks(
     with engine.connect() as connection:
         rows = connection.execute(_task_statement(
             sales_person_id=user["user_id"])).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            rows,
+            "task_id",
+        )
         return {"tasks": [_task_response(connection, row) for row in rows]}
 
 
@@ -427,12 +547,19 @@ def get_task(
     task_id: int,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         row = connection.execute(_task_statement(
             task_id, user["user_id"])).mappings().first()
         if row is None:
             raise HTTPException(status_code=404, detail="Task not found")
+        row = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            [row],
+            "task_id",
+        )[0]
         connection.execute(update(notification_table).where(
             notification_table.c.sales_person_id == user["user_id"],
             notification_table.c.task_id == task_id,
@@ -447,9 +574,10 @@ def update_task_status(
     changes: TaskStatusInput,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     completed_at = now if changes.status == 1 else None
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         result = connection.execute(update(tasks_table).where(
             tasks_table.c.task_id == task_id,
             tasks_table.c.assigned_to.contains([user["user_id"]]),
@@ -458,6 +586,12 @@ def update_task_status(
             raise HTTPException(status_code=404, detail="Task not found")
         row = connection.execute(_task_statement(
             task_id, user["user_id"])).mappings().one()
+        row = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            [row],
+            "task_id",
+        )[0]
         return {"task": _task_response(connection, row)}
 
 
@@ -516,6 +650,16 @@ def list_notifications(
     )
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.notification_table",
+            rows,
+            "n_id",
+            {
+                "created_at": ("created_datetime",),
+                "read_at": ("read_at",),
+            },
+        )
         unread_count = connection.execute(
             unread_count_statement).scalar_one()
     return {
@@ -529,8 +673,9 @@ def mark_notification_read(
     notification_id: int,
     user: dict[str, Any] = Depends(sales_person_user),
 ) -> dict[str, bool]:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         result = connection.execute(update(notification_table).where(
             notification_table.c.n_id == notification_id,
             notification_table.c.sales_person_id == user["user_id"],

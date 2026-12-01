@@ -3,13 +3,13 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
+import { formatISTTaskDateTime } from "../../../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 type Task = { task_id: number; title: string; description: string | null; task_type_name: string; priority_name: string; status: number; created_at: string };
 
 function formatDate(value: string) {
-  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`;
-  return new Intl.DateTimeFormat("en-US", { day: "2-digit", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" }).format(new Date(timestamp));
+  return formatISTTaskDateTime(value);
 }
 
 export default function SalesPersonTaskDetail() {

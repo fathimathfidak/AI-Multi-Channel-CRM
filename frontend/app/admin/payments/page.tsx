@@ -1,6 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import {
+  formatISTDateTime,
+  getISTCalendarDate,
+  isStandardizedTimestamp,
+  TimestampMetadata,
+} from "../../../lib/dateTime";
 import styles from "./payments.module.css";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
@@ -20,6 +26,7 @@ type Sale = {
   payment_method: string;
   description: string;
   created_at: string | null;
+  timestamp_metadata?: TimestampMetadata;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -44,8 +51,9 @@ function formatCurrency(value: number) {
   }).format(value);
 }
 
-function formatDate(value: string | null) {
+function formatDate(value: string | null, standardized = false) {
   if (!value) return "-";
+  if (standardized) return formatISTDateTime(value);
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "-"
@@ -188,7 +196,11 @@ export default function AdminPaymentsPage() {
       const matchesSearch = !search || searchableValues.some(
         (value) => String(value ?? "").toLowerCase().includes(search),
       );
-      const createdDate = sale.created_at?.slice(0, 10) ?? "";
+      const createdDate = sale.created_at
+        ? isStandardizedTimestamp(sale.timestamp_metadata, "created_at")
+          ? getISTCalendarDate(sale.created_at)
+          : sale.created_at.slice(0, 10)
+        : "";
       return matchesSearch
         && (!paymentStatus || sale.payment_status === paymentStatus)
         && (!paymentMethod || sale.payment_method === paymentMethod)
@@ -389,7 +401,10 @@ export default function AdminPaymentsPage() {
                   <td>{sale.sale_id}</td>
                   <td>{displayLead(leadsById.get(sale.lead_id), sale.lead_id)}</td>
                   <td>{sale.product_name || "-"}</td>
-                  <td>{formatDate(sale.created_at)}</td>
+                  <td>{formatDate(
+                    sale.created_at,
+                    isStandardizedTimestamp(sale.timestamp_metadata, "created_at"),
+                  )}</td>
                   <td>{formatCurrency(numericValue(sale.sale_price))}</td>
                   <td>{formatCurrency(numericValue(sale.sale_paid))}</td>
                   <td>

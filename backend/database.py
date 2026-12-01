@@ -26,6 +26,7 @@ class Base(DeclarativeBase):
 
 engine = create_engine(database_url(), pool_pre_ping=True)
 
+
 # This describes the existing table for SELECT/INSERT statements only. It is
 # intentionally not registered as a migration model and is never created.
 metadata = MetaData()
@@ -154,6 +155,12 @@ leads_table = Table(
     "leads",
     metadata,
     Column("lead_id", Integer, primary_key=True),
+    Column(
+        "assigned_to_salesperson_id",
+        Integer,
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
+        nullable=True,
+    ),
     Column("company", String),
     Column("name", String),
     Column("email", String),
@@ -242,4 +249,13 @@ email_history_table = Table(
     Column("status", String(10), nullable=False),
     Column("error_details", Text),
     Column("sent_at", DateTime(timezone=True), nullable=False),
+)
+crm_timestamp_metadata_table = Table(
+    "crm_timestamp_metadata",
+    metadata,
+    Column("entity_name", String, primary_key=True),
+    Column("record_id", String, primary_key=True),
+    Column("field_name", String, primary_key=True),
+    Column("convention", String, nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
 )

@@ -2,11 +2,31 @@
 
 from typing import Any
 
-from backend.config import assignment_reminder_intervals
+from sqlalchemy import select
+
+from backend.date_time import opt_in_utc_timestamp_metadata_cursor
+from backend.database import lead_assignments_table
 
 
 class LeadAssignmentError(RuntimeError):
     """Raised when a newly inserted lead cannot be assigned."""
+
+
+def latest_active_assignment_user_id(lead_id: Any) -> Any:
+    assignment = lead_assignments_table.alias("current_lead_assignment")
+    return (
+        select(assignment.c.user_id)
+        .where(
+            assignment.c.lead_id == lead_id,
+            assignment.c.unassigned_at.is_(None),
+        )
+        .order_by(
+            assignment.c.assigned_at.desc().nulls_last(),
+            assignment.c.id.desc(),
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
 
 
 def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
@@ -52,6 +72,7 @@ def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
 
     # Keep public.lead_assignments.id independent from the business arrival
     # sequence. It continues to use the assignment row sequence.
+    opt_in_utc_timestamp_metadata_cursor(cursor)
     cursor.execute(
         """
         SELECT nextval('public.lead_assignments_id_seq')
@@ -69,7 +90,10 @@ def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
         """
         INSERT INTO public.lead_assignments
             (id, lead_id, user_id, assigned_type_id, assigned_at)
-        VALUES (%(id)s, %(lead_id)s, %(user_id)s, 2, CURRENT_TIMESTAMP)
+        VALUES (
+            %(id)s, %(lead_id)s, %(user_id)s, 2,
+            timezone('UTC', CURRENT_TIMESTAMP)
+        )
         """,
         {
             "id": assignment_id,
@@ -77,6 +101,21 @@ def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
             "user_id": sales_person_id,
         },
     )
+    cursor.execute(
+        """
+        UPDATE public.leads
+        SET assigned_to_salesperson_id = %(user_id)s
+        WHERE lead_id = %(lead_id)s
+        """,
+        {
+            "lead_id": lead_id,
+            "user_id": sales_person_id,
+        },
+    )
+    if cursor.rowcount != 1:
+        raise LeadAssignmentError(
+            "Unable to synchronize the lead's current assignment"
+        )
 
     # Always create a fresh notification row for the assigned lead.
     # The assignment rotation and the assignment row id sequence remain
@@ -88,37 +127,13 @@ def assign_lead_and_notify(cursor: Any, lead_id: int) -> int:
              is_read, created_datetime)
         VALUES (%(sales_person_id)s, %(lead_id)s, 1,
                 'New Lead Assigned', 'You have 1 new lead assigned to you.',
-                FALSE, CURRENT_TIMESTAMP)
+                FALSE, timezone('UTC', CURRENT_TIMESTAMP))
         """,
         {
             "sales_person_id": sales_person_id,
             "lead_id": lead_id,
         },
     )
-
-    call_minutes, message_minutes = assignment_reminder_intervals()
-    cursor.execute(
-        """
-        INSERT INTO public.lead_assignment_reminders
-            (assignment_id, lead_id, sales_person_id, stage_key, due_at)
-        SELECT assignment.id, assignment.lead_id, assignment.user_id,
-               stage.stage_key,
-               assignment.assigned_at
-                   + stage.offset_minutes * INTERVAL '1 minute'
-        FROM public.lead_assignments AS assignment
-        CROSS JOIN (
-            VALUES
-                ('call', %(call_minutes)s::integer),
-                ('email_message', %(message_minutes)s::integer)
-        ) AS stage(stage_key, offset_minutes)
-        WHERE assignment.id = %(assignment_id)s
-        ON CONFLICT (assignment_id, stage_key) DO NOTHING
-        """,
-        {
-            "assignment_id": assignment_id,
-            "call_minutes": call_minutes,
-            "message_minutes": message_minutes,
-        },
-    )
+    cursor.execute("SET LOCAL crm.timestamp_convention = ''")
 
     return sales_person_id

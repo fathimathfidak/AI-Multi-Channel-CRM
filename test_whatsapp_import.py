@@ -20,6 +20,7 @@ class Cursor:
         self.result = None
         self.has_result = False
         self.rows = []
+        self.rowcount = 1
 
     def __enter__(self):
         return self
@@ -59,6 +60,8 @@ class Cursor:
             self.has_result = True
         elif "INSERT INTO public.lead_assignments" in query:
             self.records.append(("assignment", params))
+        elif "UPDATE public.leads" in query:
+            self.records.append(("lead_assignee_sync", params))
         elif "INSERT INTO public.notification_table" in query:
             self.records.append(("notification", params))
 
@@ -148,6 +151,7 @@ def test_valid_import_inserts_whatsapp_lead(monkeypatch):
     assert connection.commits == 1
     assert [kind for kind, _params in connection.cursor_instance.records] == [
         "assignment",
+        "lead_assignee_sync",
         "notification",
     ]
 

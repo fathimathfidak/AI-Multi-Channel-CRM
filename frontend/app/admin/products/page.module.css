@@ -201,14 +201,78 @@
 
 .tableWrap {
   max-height: min(68vh, 48rem);
+  overflow-x: hidden;
 }
 
 .table {
-  min-width: 1040px;
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.table th,
+.table td {
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.table th {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  white-space: normal;
 }
 
 .table td {
-  vertical-align: middle;
+  line-height: 1.45;
+}
+
+.table th:nth-child(1),
+.table td:nth-child(1) {
+  width: 8%;
+}
+
+.table th:nth-child(2),
+.table td:nth-child(2) {
+  width: 18%;
+}
+
+.table th:nth-child(3),
+.table td:nth-child(3) {
+  width: 22%;
+}
+
+.table th:nth-child(4),
+.table td:nth-child(4) {
+  width: 11%;
+}
+
+.table th:nth-child(5),
+.table td:nth-child(5) {
+  width: 11%;
+}
+
+.table th:nth-child(6),
+.table td:nth-child(6) {
+  width: 7%;
+}
+
+.table th:nth-child(7),
+.table td:nth-child(7) {
+  width: 7%;
+}
+
+.table th:nth-child(8),
+.table td:nth-child(8) {
+  width: 8%;
+  text-align: center;
+}
+
+.table th:nth-child(9),
+.table td:nth-child(9) {
+  width: 8%;
 }
 
 .actionsCell {
@@ -219,7 +283,63 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.45rem;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.iconButton {
+  display: inline-flex;
+  width: 2rem;
+  min-width: 2rem;
+  height: 2rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid #dfe8e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #356453;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.iconButton svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.iconButton:hover:not(:disabled) {
+  border-color: #b7d4c6;
+  background: #f3faf6;
+}
+
+.iconButton:focus-visible {
+  outline: 3px solid rgba(59, 154, 123, 0.35);
+  outline-offset: 2px;
+}
+
+.iconButton:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.productCell {
+  display: table-cell;
+}
+
+.productName {
+  display: block;
+  color: #26342d;
+  font-weight: 700;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.productCell > span {
+  display: block;
+  margin-top: 0.15rem;
+  color: #607068;
+  overflow-wrap: anywhere;
 }
 
 .currentImage {
@@ -240,8 +360,9 @@
 }
 
 .description {
-  max-width: 19rem;
-  white-space: normal !important;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.45;
 }
 
@@ -274,6 +395,14 @@
 }
 
 @media (max-width: 700px) {
+  .tableWrap {
+    overflow-x: auto;
+  }
+
+  .table {
+    min-width: 900px;
+  }
+
   .page {
     gap: 1rem;
   }

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, inspect, select, update
+from sqlalchemy import case, delete, func, inspect, select, update
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -14,6 +14,12 @@ from backend.auth import (
     ACTIVE_STATUS,
     SALES_PERSON_USER_TYPE_ID,
     admin_user,
+)
+from backend.date_time import (
+    attach_timestamp_metadata,
+    opt_in_utc_timestamp_metadata,
+    opt_in_utc_timestamp_metadata_cursor,
+    utc_now_naive,
 )
 from backend.database import (
     engine,
@@ -50,6 +56,9 @@ class LeadResponse(BaseModel):
     email: str | None
     phone: str | None
     canonical_phone: str | None = None
+    assigned_to_salesperson_id: int | None = None
+    assigned_to_name: str | None = None
+    assigned_to_is_active: bool | None = None
     source: str | None
     message: str | None
     campaign_id: str | None
@@ -59,6 +68,7 @@ class LeadResponse(BaseModel):
     market_source_id: int | None
     created_at: datetime
     updated_at: datetime
+    timestamp_metadata: dict[str, str] = Field(default_factory=dict)
 
 
 class LeadUpdate(BaseModel):
@@ -244,7 +254,8 @@ def create_admin_lead(
                         ),
                     )
 
-            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            opt_in_utc_timestamp_metadata_cursor(cursor)
+            now = utc_now_naive()
             cursor.execute(
                 """
                 INSERT INTO public.leads
@@ -682,11 +693,30 @@ def admin_leads(
     }
     if "canonical_phone" in available_columns:
         lead_columns.append(leads_table.c.canonical_phone)
+    lead_columns.append(leads_table.c.assigned_to_salesperson_id)
+    assigned_sales_person = users_table.alias("assigned_sales_person")
     lead_statement = (
         select(
             *lead_columns,
             market_sources_table.c.name.label("source_name"),
             priority_table.c.name.label("priority_name"),
+            func.nullif(
+                func.trim(
+                    func.concat_ws(
+                        " ",
+                        assigned_sales_person.c.first_name,
+                        assigned_sales_person.c.last_name,
+                    ),
+                ),
+                "",
+            ).label("assigned_to_name"),
+            case(
+                (
+                    assigned_sales_person.c.user_id.is_(None),
+                    None,
+                ),
+                else_=assigned_sales_person.c.status == ACTIVE_STATUS,
+            ).label("assigned_to_is_active"),
         )
         .select_from(
             leads_table
@@ -699,6 +729,11 @@ def admin_leads(
                 priority_table,
                 leads_table.c.priority_id == priority_table.c.priority_id,
             )
+            .outerjoin(
+                assigned_sales_person,
+                leads_table.c.assigned_to_salesperson_id
+                == assigned_sales_person.c.user_id,
+            )
         )
         .where(*filters)
         .order_by(leads_table.c.created_at.desc())
@@ -708,6 +743,12 @@ def admin_leads(
     with engine.connect() as connection:
         total_count = int(connection.execute(count_statement).scalar_one())
         rows = connection.execute(lead_statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.leads",
+            rows,
+            "lead_id",
+        )
 
     total_pages = (total_count + page_size - 1) // page_size
     return {
@@ -732,8 +773,14 @@ def admin_leads(
                     if key in row
                 },
                 canonical_phone=row.get("canonical_phone"),
+                assigned_to_salesperson_id=row.get(
+                    "assigned_to_salesperson_id",
+                ),
+                assigned_to_name=row.get("assigned_to_name"),
+                assigned_to_is_active=row.get("assigned_to_is_active"),
                 source=row["source_name"],
                 priority=row["priority_name"],
+                timestamp_metadata=row.get("timestamp_metadata", {}),
             ).model_dump(mode="json")
             for row in rows
         ],
@@ -789,19 +836,6 @@ def update_admin_lead(
     values = changes.model_dump(exclude_unset=True)
     if "name" in values:
         values["name"] = _validate_lead_name(values["name"])
-    if "phone" in values:
-        supplied_phone = values["phone"]
-        if supplied_phone is None:
-            values["canonical_phone"] = None
-        else:
-            canonical_phone = canonicalize_phone(supplied_phone)
-            if canonical_phone is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Please enter a valid international phone number.",
-                )
-            values["phone"] = canonical_phone
-            values["canonical_phone"] = canonical_phone
     if "market_source_id" in values and values["market_source_id"] is not None:
         source_exists = select(market_sources_table.c.market_source_id).where(
             market_sources_table.c.market_source_id
@@ -819,9 +853,42 @@ def update_admin_lead(
             if connection.execute(priority_exists).first() is None:
                 raise HTTPException(status_code=422, detail="Invalid priority")
 
-    values["updated_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
+    values["updated_at"] = utc_now_naive()
     try:
         with engine.begin() as connection:
+            opt_in_utc_timestamp_metadata(connection)
+            current_lead = connection.execute(
+                select(leads_table.c.phone)
+                .where(leads_table.c.lead_id == lead_id)
+                .with_for_update()
+            ).first()
+            if current_lead is None:
+                raise HTTPException(status_code=404, detail="Lead not found")
+
+            if "phone" in values:
+                supplied_phone = values["phone"]
+                current_phone = current_lead[0]
+                phone_is_unchanged = supplied_phone == current_phone or (
+                    supplied_phone in (None, "")
+                    and current_phone in (None, "")
+                )
+                if phone_is_unchanged:
+                    values.pop("phone")
+                elif supplied_phone is None:
+                    values["canonical_phone"] = None
+                else:
+                    canonical_phone = canonicalize_phone(supplied_phone)
+                    if canonical_phone is None:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                "Please enter a valid international phone "
+                                "number."
+                            ),
+                        )
+                    values["phone"] = canonical_phone
+                    values["canonical_phone"] = canonical_phone
+
             if values.get("canonical_phone") is not None:
                 connection.execute(
                     text(

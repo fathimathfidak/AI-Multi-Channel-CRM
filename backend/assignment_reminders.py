@@ -1,49 +1,16 @@
-"""Database-backed reminders for newly assigned leads."""
+"""Retired entry point for automatic assignment reminder delivery."""
 
 import logging
 
-from sqlalchemy import select, text, update
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy import select
 
 from backend.database import (
-    assignment_reminders_table,
-    engine,
     lead_assignments_table,
-    notification_table,
-    notification_types_table,
     users_table,
 )
 
 
 logger = logging.getLogger(__name__)
-NOTIFICATION_TYPE_NAME = "assignment_reminder"
-BATCH_SIZE = 100
-REMINDER_COPY = {
-    "call": (
-        "Call the customer",
-        "Call the customer about the assigned lead.",
-    ),
-    "email_message": (
-        "Email/message the customer",
-        "Email or message the customer about the assigned lead.",
-    ),
-}
-
-
-def _due_reminders_statement():
-    return (
-        select(assignment_reminders_table)
-        .where(
-            assignment_reminders_table.c.status == "pending",
-            assignment_reminders_table.c.due_at <= text("CURRENT_TIMESTAMP"),
-        )
-        .order_by(
-            assignment_reminders_table.c.due_at,
-            assignment_reminders_table.c.reminder_id,
-        )
-        .limit(BATCH_SIZE)
-        .with_for_update(skip_locked=True)
-    )
 
 
 def _assignment_statement(assignment_id: int, *, lock: bool = True):
@@ -92,84 +59,7 @@ def run_assignment_reminders_job() -> dict[str, int]:
         "already_created": 0,
         "reassigned_cancelled": 0,
     }
-    with engine.begin() as connection:
-        notification_type_id = connection.execute(
-            select(notification_types_table.c.id).where(
-                notification_types_table.c.name == NOTIFICATION_TYPE_NAME
-            )
-        ).scalar_one_or_none()
-        if notification_type_id is None:
-            raise RuntimeError(
-                "Assignment reminder migration is not applied"
-            )
-
-        reminders = connection.execute(
-            _due_reminders_statement()
-        ).mappings().all()
-        summary["due_reminders_checked"] = len(reminders)
-
-        for reminder in reminders:
-            assignment = connection.execute(
-                _assignment_statement(reminder["assignment_id"])
-            ).mappings().first()
-            if (
-                assignment is None
-                or assignment["unassigned_at"] is not None
-                or assignment["current_assignment_id"]
-                != assignment["id"]
-                or assignment["lead_id"] != reminder["lead_id"]
-                or assignment["user_id"] != reminder["sales_person_id"]
-                or assignment["sales_person_status"] != 1
-                or assignment["sales_person_type"] != 3
-            ):
-                connection.execute(
-                    update(assignment_reminders_table)
-                    .where(
-                        assignment_reminders_table.c.reminder_id
-                        == reminder["reminder_id"]
-                    )
-                    .values(status="cancelled")
-                )
-                summary["reassigned_cancelled"] += 1
-                continue
-
-            title, message = REMINDER_COPY[reminder["stage_key"]]
-            result = connection.execute(
-                postgres_insert(notification_table)
-                .values(
-                    sales_person_id=reminder["sales_person_id"],
-                    lead_id=reminder["lead_id"],
-                    task_id=None,
-                    follow_up_id=None,
-                    assignment_reminder_id=reminder["reminder_id"],
-                    type=notification_type_id,
-                    title=title,
-                    message=message,
-                    is_read=False,
-                    read_at=None,
-                    created_datetime=text("CURRENT_TIMESTAMP"),
-                )
-                .on_conflict_do_nothing(
-                    index_elements=[
-                        notification_table.c.assignment_reminder_id
-                    ]
-                )
-            )
-            connection.execute(
-                update(assignment_reminders_table)
-                .where(
-                    assignment_reminders_table.c.reminder_id
-                    == reminder["reminder_id"]
-                )
-                .values(
-                    status="delivered",
-                    delivered_at=text("CURRENT_TIMESTAMP"),
-                )
-            )
-            if result.rowcount:
-                summary["notifications_created"] += 1
-            else:
-                summary["already_created"] += 1
+    logger.info("Automatic assignment reminders are disabled")
     return summary
 
 

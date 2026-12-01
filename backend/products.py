@@ -471,7 +471,7 @@ async def update_product(
             status = :status,
             category_id = :category_id,
             updated_by = :admin_id,
-            updated_at = CURRENT_TIMESTAMP
+            updated_at = timezone('UTC', CURRENT_TIMESTAMP)
         WHERE product_id = :product_id
         RETURNING
             product_id,
@@ -693,7 +693,7 @@ def publish_product_to_facebook(
             "UPDATE public.social_media_posts "
             "SET external_post_id = :external_post_id, post_url = :post_url, "
             "social_account_id = COALESCE(:social_account_id, social_account_id), "
-            "status = 1, updated_at = CURRENT_TIMESTAMP "
+            "status = 1, updated_at = timezone('UTC', CURRENT_TIMESTAMP) "
             "WHERE social_post_id = :social_post_id"
         )
         try:

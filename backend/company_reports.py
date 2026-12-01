@@ -1,12 +1,13 @@
 """Administrator-only company reporting routes."""
 
-from datetime import datetime
+from datetime import datetime, time, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 
 from backend.auth import admin_user
+from backend.date_time import IST, attach_timestamp_metadata
 from backend.database import engine
 
 
@@ -25,6 +26,16 @@ def monthly_sales_report(
         if month == 12
         else datetime(year, month + 1, 1)
     )
+    standardized_start = datetime.combine(
+        start_date.date(),
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
+    standardized_end = datetime.combine(
+        end_date.date(),
+        time.min,
+        tzinfo=IST,
+    ).astimezone(timezone.utc)
     statement = text(
         """
          SELECT s.sale_id, p.product_name, ms.name AS sale_source,
@@ -41,16 +52,51 @@ def monthly_sales_report(
             ON sale_status_lookup.id = s.sale_status
         LEFT JOIN public.payment_status AS payment_status_lookup
             ON payment_status_lookup.id = s.payment_status
-        WHERE s.created_at >= :start_date
-          AND s.created_at < :end_date
+        WHERE (
+            (
+                EXISTS (
+                    SELECT 1
+                    FROM public.crm_timestamp_metadata AS timestamp_metadata
+                    WHERE timestamp_metadata.entity_name = 'public.sales'
+                      AND timestamp_metadata.record_id = s.sale_id::TEXT
+                      AND timestamp_metadata.field_name = 'created_at'
+                      AND timestamp_metadata.convention = 'utc-v1'
+                )
+                AND EXTRACT(EPOCH FROM s.created_at) >= :standardized_start
+                AND EXTRACT(EPOCH FROM s.created_at) < :standardized_end
+            )
+            OR (
+                NOT EXISTS (
+                    SELECT 1
+                    FROM public.crm_timestamp_metadata AS timestamp_metadata
+                    WHERE timestamp_metadata.entity_name = 'public.sales'
+                      AND timestamp_metadata.record_id = s.sale_id::TEXT
+                      AND timestamp_metadata.field_name = 'created_at'
+                      AND timestamp_metadata.convention = 'utc-v1'
+                )
+                AND s.created_at >= :start_date
+                AND s.created_at < :end_date
+            )
+        )
         ORDER BY s.created_at DESC, s.sale_id DESC
         """
     )
     with engine.connect() as connection:
         rows = connection.execute(
             statement,
-            {"start_date": start_date, "end_date": end_date},
+            {
+                "start_date": start_date,
+                "end_date": end_date,
+                "standardized_start": standardized_start.timestamp(),
+                "standardized_end": standardized_end.timestamp(),
+            },
         ).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.sales",
+            rows,
+            "sale_id",
+        )
 
     sales = []
     for row in rows:

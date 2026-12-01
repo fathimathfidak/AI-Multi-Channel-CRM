@@ -1,6 +1,12 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
+import {
+  formatISTDateTime,
+  getCurrentISTMonthYear,
+  TimestampMetadata,
+} from "../../../lib/dateTime";
+import styles from "./page.module.css";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const monthNames = [
@@ -18,6 +24,7 @@ type ReportSale = {
   created_at: string;
   sale_status: string | null;
   payment_status: string | null;
+  timestamp_metadata?: TimestampMetadata;
 };
 
 function authHeaders() {
@@ -32,16 +39,15 @@ function formatMoney(value: string) {
   }).format(Number(value || 0));
 }
 
-function formatDate(value: string) {
-  const [date] = value.split("T");
+function formatDate(value: string, standardized = false) {
+  if (standardized) return formatISTDateTime(value);
+  const date = value.split("T")[0];
   const [year, month, day] = date.split("-");
   return year && month && day ? `${day}/${month}/${year}` : "-";
 }
 
 export default function CompanyReportsPage() {
-  const now = new Date();
-  const currentMonth = now.getMonth() + 1;
-  const currentYear = now.getFullYear();
+  const { month: currentMonth, year: currentYear } = getCurrentISTMonthYear();
   const [month, setMonth] = useState(currentMonth);
   const [year, setYear] = useState(currentYear);
   const [sales, setSales] = useState<ReportSale[]>([]);
@@ -118,8 +124,8 @@ export default function CompanyReportsPage() {
         </form>
 
         {error && <p className="form-error" role="alert">{error}</p>}
-        <div className="leads-table-wrap company-report-table-wrap">
-          <table className="leads-table company-report-table">
+        <div className={`leads-table-wrap company-report-table-wrap ${styles.tableWrap}`} role="region" aria-label="Monthly Sales Report table">
+          <table className={`leads-table company-report-table ${styles.table}`}>
             <thead>
               <tr>
                 <th>Sale ID</th>
@@ -128,7 +134,7 @@ export default function CompanyReportsPage() {
                 <th>Sale Price</th>
                 <th>Discount</th>
                 <th>Payment</th>
-                <th>Date</th>
+                <th>Sale Date &amp; Time</th>
                 <th>Sale Status</th>
                 <th>Payment Status</th>
               </tr>
@@ -146,7 +152,10 @@ export default function CompanyReportsPage() {
                   <td>{formatMoney(sale.sale_price)}</td>
                   <td>{formatMoney(sale.sale_discount)}</td>
                   <td>{formatMoney(sale.sale_paid)}</td>
-                  <td>{formatDate(sale.created_at)}</td>
+                  <td>{formatDate(
+                    sale.created_at,
+                    sale.timestamp_metadata?.created_at === "utc-v1",
+                  )}</td>
                   <td>{sale.sale_status || "-"}</td>
                   <td>{sale.payment_status || "-"}</td>
                 </tr>

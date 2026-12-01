@@ -70,10 +70,12 @@ class Result:
 
 
 class ManagerConnection:
-    def __init__(self, allowed=(22,)):
+    def __init__(self, allowed=(22,), task_exists=True):
         self.allowed = allowed
         self.notifications = []
         self.task_insert = None
+        self.task_exists = task_exists
+        self.delete_statements = []
 
     def __enter__(self):
         return self
@@ -83,12 +85,17 @@ class ManagerConnection:
 
     def execute(self, statement):
         sql = str(statement)
+        if statement.is_delete:
+            self.delete_statements.append(statement)
+            return Result(rowcount=1)
         if statement.is_insert:
             if "notification_table" in sql:
                 self.notifications.append(statement)
             else:
                 self.task_insert = statement
             return Result()
+        if "FOR UPDATE" in sql:
+            return Result(row=(91,) if self.task_exists else None)
         if statement.is_update:
             return Result(rowcount=1)
         if "notification_types" in sql:
@@ -108,8 +115,8 @@ class ManagerConnection:
 
 
 class ManagerEngine:
-    def __init__(self, allowed=(22,)):
-        self.connection = ManagerConnection(allowed)
+    def __init__(self, allowed=(22,), task_exists=True):
+        self.connection = ManagerConnection(allowed, task_exists)
 
     def connect(self):
         return self.connection
@@ -171,3 +178,28 @@ def test_sales_person_cannot_access_business_manager_tasks():
             status_code=403, detail="Business Manager access required")))
     response = TestClient(main.app).get("/business-manager/tasks")
     assert response.status_code == 403
+
+
+def test_manager_delete_removes_owned_task_and_its_notifications(monkeypatch):
+    engine = ManagerEngine()
+    monkeypatch.setattr(manager_tasks, "engine", engine)
+
+    response = TestClient(main.app).delete("/business-manager/tasks/91")
+
+    assert response.status_code == 204
+    assert len(engine.connection.delete_statements) == 2
+    notification_delete, task_delete = engine.connection.delete_statements
+    assert "notification_table.task_id" in str(notification_delete)
+    assert set(notification_delete.compile().params.values()) == {91}
+    assert "tasks.assigned_by" in str(task_delete)
+    assert set(task_delete.compile().params.values()) == {91, BM["user_id"]}
+
+
+def test_manager_cannot_delete_another_managers_task(monkeypatch):
+    engine = ManagerEngine(task_exists=False)
+    monkeypatch.setattr(manager_tasks, "engine", engine)
+
+    response = TestClient(main.app).delete("/business-manager/tasks/91")
+
+    assert response.status_code == 404
+    assert engine.connection.delete_statements == []

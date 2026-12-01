@@ -9,6 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, insert, select
 
 from backend.auth import current_user
+from backend.date_time import (
+    attach_timestamp_metadata,
+    opt_in_utc_timestamp_metadata,
+)
 from backend.database import (
     email_history_table,
     engine,
@@ -228,6 +232,7 @@ def send_lead_email(
 
     attempted_at = datetime.now(timezone.utc)
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         for outcome in outcomes:
             connection.execute(
                 insert(email_history_table).values(
@@ -292,6 +297,12 @@ def email_history(
 
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.email_history",
+            rows,
+            "email_history_id",
+        )
         total_count = int(connection.execute(count_statement).scalar_one())
 
     total_pages = (total_count + page_size - 1) // page_size
@@ -307,6 +318,7 @@ def email_history(
                     if value
                 ),
                 "sent_at": row["sent_at"],
+                "timestamp_metadata": row.get("timestamp_metadata", {}),
                 "status": str(row["status"]).title(),
                 "error_details": row["error_details"],
             }

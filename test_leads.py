@@ -68,10 +68,16 @@ class FakeInspector:
 
 
 class MutationConnection:
-    def __init__(self, phone_rows=None, unresolved_stop=False):
+    def __init__(
+        self,
+        phone_rows=None,
+        unresolved_stop=False,
+        current_phone=None,
+    ):
         self.update_statement = None
         self.phone_rows = phone_rows or []
         self.unresolved_stop = unresolved_stop
+        self.current_phone = current_phone
 
     def __enter__(self):
         return self
@@ -81,6 +87,8 @@ class MutationConnection:
 
     def execute(self, statement, _parameters=None):
         sql = str(statement)
+        if "FOR UPDATE" in sql:
+            return FakeResult(rows=[(self.current_phone,)])
         if "pg_advisory_xact_lock" in sql:
             return FakeResult()
         if "opt_out_detected IS TRUE" in sql:
@@ -94,8 +102,17 @@ class MutationConnection:
 
 
 class MutationEngine:
-    def __init__(self, phone_rows=None, unresolved_stop=False):
-        self.connection = MutationConnection(phone_rows, unresolved_stop)
+    def __init__(
+        self,
+        phone_rows=None,
+        unresolved_stop=False,
+        current_phone=None,
+    ):
+        self.connection = MutationConnection(
+            phone_rows,
+            unresolved_stop,
+            current_phone,
+        )
 
     def connect(self):
         return self.connection
@@ -281,6 +298,11 @@ class ManualLeadCursor:
     def execute(self, statement, parameters=None):
         sql = str(statement)
         self.statements.append((sql, parameters))
+        if (
+            sql.startswith("SET LOCAL crm.timestamp_convention")
+            or sql.startswith("SELECT set_config('crm.timestamp_transaction_id'")
+        ):
+            return
         if "FROM public.market_sources" in sql:
             self.next_all = self.source_rows
         elif "INSERT INTO public.leads" in sql:
@@ -335,6 +357,9 @@ def lead_row(
     created_at,
     *,
     canonical_phone=None,
+    assigned_to_salesperson_id=None,
+    assigned_to_name=None,
+    assigned_to_is_active=None,
     source_name="Meta Ads",
     priority_name="HOT",
 ):
@@ -345,6 +370,7 @@ def lead_row(
         "email": f"lead{lead_id}@example.com",
         "phone": None,
         "canonical_phone": canonical_phone,
+        "assigned_to_salesperson_id": assigned_to_salesperson_id,
         "source": "legacy source",
         "message": None,
         "campaign_id": None,
@@ -355,6 +381,8 @@ def lead_row(
         "updated_at": created_at,
         "source_name": source_name,
         "priority_name": priority_name,
+        "assigned_to_name": assigned_to_name,
+        "assigned_to_is_active": assigned_to_is_active,
     }
 
 
@@ -412,6 +440,62 @@ def test_admin_leads_returns_joined_labels_latest_first(monkeypatch):
     assert body["total_pages"] == 1
     assert body["has_next"] is False
     assert body["has_previous"] is False
+
+
+def test_admin_leads_return_latest_active_sales_person_or_unassigned(
+    monkeypatch,
+):
+    rows = [
+        lead_row(
+            3,
+            datetime(2026, 9, 15, 12, 0),
+            assigned_to_salesperson_id=22,
+            assigned_to_name="Reassigned Sales Person",
+            assigned_to_is_active=True,
+        ),
+        lead_row(
+            2,
+            datetime(2026, 9, 14, 12, 0),
+            assigned_to_name=None,
+        ),
+        lead_row(
+            1,
+            datetime(2026, 9, 13, 12, 0),
+            assigned_to_salesperson_id=23,
+            assigned_to_name="Inactive Sales Person",
+            assigned_to_is_active=False,
+        ),
+    ]
+    fake_engine = FakeEngine(rows, len(rows))
+    response = client_with_admin(
+        monkeypatch,
+        rows,
+        len(rows),
+        fake_engine=fake_engine,
+    ).get("/admin/leads")
+
+    assert response.status_code == 200
+    assert [
+        lead["assigned_to_name"] for lead in response.json()["leads"]
+    ] == [
+        "Reassigned Sales Person",
+        None,
+        "Inactive Sales Person",
+    ]
+    assert [
+        lead["assigned_to_salesperson_id"]
+        for lead in response.json()["leads"]
+    ] == [22, None, 23]
+    assert [
+        lead["assigned_to_is_active"]
+        for lead in response.json()["leads"]
+    ] == [True, None, False]
+    lead_sql = str(fake_engine.connection.statements[1])
+    assert "leads.assigned_to_salesperson_id" in lead_sql
+    assert "leads.assigned_to_salesperson_id = assigned_sales_person.user_id" in lead_sql
+    assert "assigned_sales_person.status" in lead_sql
+    assert "current_lead_assignment" not in lead_sql
+    assert "current_lead_sales_person" not in lead_sql
 
 
 def test_admin_leads_limits_page_size_to_fifty(monkeypatch):
@@ -892,6 +976,24 @@ def test_admin_lead_phone_update_stores_canonical_e164(monkeypatch):
     params = engine.connection.update_statement.compile().params
     assert params["phone"] == "+14155552671"
     assert params["canonical_phone"] == "+14155552671"
+
+
+def test_admin_lead_update_preserves_unchanged_legacy_phone(monkeypatch):
+    legacy_phone = "020 7946 0018"
+    engine = MutationEngine(current_phone=legacy_phone)
+    monkeypatch.setattr(leads, "engine", engine)
+    main.app.dependency_overrides[leads.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).patch(
+        "/admin/leads/1",
+        json={"name": "Updated Lead", "phone": legacy_phone},
+    )
+
+    assert response.status_code == 200
+    params = engine.connection.update_statement.compile().params
+    assert params["name"] == "Updated Lead"
+    assert "phone" not in params
+    assert "canonical_phone" not in params
 
 
 def test_admin_lead_phone_update_rejects_local_number(monkeypatch):

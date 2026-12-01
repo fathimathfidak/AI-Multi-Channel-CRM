@@ -11,11 +11,19 @@ ADMIN = {"user_id": 10, "user_type_id": 1, "status": 1}
 
 
 class Result:
-    def __init__(self, rows=None, row=None, rowcount=None, inserted_id=31):
+    def __init__(
+        self,
+        rows=None,
+        row=None,
+        rowcount=None,
+        inserted_id=31,
+        scalar=None,
+    ):
         self.rows = rows or []
         self.row = row
         self.rowcount = rowcount
         self.inserted_primary_key = (inserted_id,)
+        self.scalar = scalar
 
     def mappings(self):
         return self
@@ -28,6 +36,11 @@ class Result:
 
     def one(self):
         return self.row
+
+    def scalar_one(self):
+        if self.scalar is not None:
+            return self.scalar
+        return self.row if self.row is not None else len(self.rows)
 
 
 class ListConnection:
@@ -42,6 +55,7 @@ class ListConnection:
 
     def execute(self, statement):
         if statement.is_select:
+            sql = str(statement)
             compiled = statement.compile().params
             statuses = next(
                 (value for key, value in compiled.items()
@@ -49,6 +63,8 @@ class ListConnection:
                 (1, 2),
             )
             rows = [row for row in self.rows if row["status"] in statuses]
+            if "count(" in sql.lower():
+                return Result(scalar=len(rows))
             return Result(rows=rows)
         return Result()
 
@@ -238,6 +254,65 @@ def test_admin_can_list_business_managers_without_password(monkeypatch):
     assert response.status_code == 200
     assert response.json()["business_managers"][0]["user_id"] == 31
     assert "password" not in response.text
+
+
+def test_admin_business_manager_search_status_and_archived_combine(monkeypatch):
+    rows = [
+        {
+            "user_id": 31,
+            "first_name": "Morgan",
+            "last_name": "Manager",
+            "email": "morgan.manager@example.com",
+            "phone": "+1 (555) 000-0031",
+            "status": 1,
+        },
+        {
+            "user_id": 32,
+            "first_name": "Taylor",
+            "last_name": "Archived",
+            "email": "taylor@example.com",
+            "phone": "+44 20 7946 0032",
+            "status": 0,
+        },
+    ]
+
+    class RecordingListConnection(ListConnection):
+        def __init__(self):
+            super().__init__(rows)
+            self.statements = []
+
+        def execute(self, statement):
+            self.statements.append(statement)
+            if "count(" in str(statement).lower():
+                return Result(scalar=1)
+            return Result(rows=[rows[0]])
+
+    engine = type("RecordingEngine", (), {})()
+    engine.connection = RecordingListConnection()
+    engine.connect = lambda: engine.connection
+    monkeypatch.setattr(business_managers, "engine", engine)
+
+    response = TestClient(main.app).get(
+        "/admin/business-managers",
+        params={
+            "search": "MORGAN",
+            "status": "active",
+            "include_archived": "true",
+            "page": 1,
+            "page_size": 50,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [row["user_id"] for row in response.json()["business_managers"]] == [31]
+    assert response.json()["total_count"] == 1
+    sql = " ".join(
+        str(statement) for statement in engine.connection.statements
+    )
+    assert "users.first_name" in sql
+    assert "users.email" in sql
+    assert "users.phone" in sql
+    assert "concat_ws" in sql.lower()
 
 
 def test_admin_can_create_business_manager_with_role_two_and_hashed_password(monkeypatch):

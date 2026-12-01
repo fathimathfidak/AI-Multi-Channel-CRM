@@ -1,6 +1,8 @@
 from datetime import datetime
+from types import SimpleNamespace
 
 import backend.follow_up_reminders as reminders
+from sqlalchemy.dialects import postgresql
 
 
 DUE_ROW = {
@@ -42,7 +44,7 @@ class StatementConnection:
     def execute(self, statement):
         self.statements.append(statement)
         sql = str(statement)
-        if statement.is_insert:
+        if getattr(statement, "is_insert", False):
             self.inserts.append(statement)
             return Result(primary_key=[71])
         if "follow_ups.follow_id" in sql:
@@ -117,12 +119,63 @@ def test_future_follow_up_query_requires_due_time():
     assert "CURRENT_TIMESTAMP" in str(connection.statements[-1])
 
 
+def test_reminder_is_scheduled_exactly_ten_minutes_before_followup():
+    sql = str(
+        reminders.effective_reminder_time().compile(
+            dialect=postgresql.dialect()
+        )
+    )
+    assert "INTERVAL '10 minutes'" in sql
+    assert "coalesce" in sql.lower()
+
+
+def test_due_window_uses_utc_and_only_includes_reminders_at_or_after_due_time():
+    connection = StatementConnection()
+    reminders.get_due_followups(connection, set())
+    sql = str(connection.statements[-1])
+    assert "timezone('UTC', CURRENT_TIMESTAMP)" in sql
+    assert "INTERVAL '10 minutes'" in sql
+    assert "coalesce" in sql.lower()
+
+
+def test_due_window_keeps_marked_and_unmarked_schedules_on_separate_paths():
+    connection = StatementConnection()
+    reminders.get_due_followups(connection, set())
+    sql = str(connection.statements[-1])
+
+    assert "crm_timestamp_metadata" in sql
+    assert "timestamp_metadata.convention = 'utc-v1'" in sql
+    assert sql.count(
+        "FROM public.crm_timestamp_metadata AS timestamp_metadata"
+    ) == 4
+    assert "timezone('UTC', CURRENT_TIMESTAMP)" in sql
+
+
+def test_reminder_write_opts_in_only_its_transaction():
+    connection = StatementConnection()
+    connection.dialect = SimpleNamespace(name="postgresql")
+    reminders.create_followup_reminder(connection, DUE_ROW, SALES_ROW)
+
+    assert str(connection.statements[0]) == (
+        "SET LOCAL crm.timestamp_convention = 'utc-v1'"
+    )
+    assert "crm.timestamp_transaction_id" in str(connection.statements[1])
+    assert connection.inserts
+
+
+def test_followup_created_less_than_ten_minutes_before_due_is_eligible():
+    connection = StatementConnection()
+    reminders.get_due_followups(connection, set())
+    sql = str(connection.statements[-1])
+    assert "f_created_at" not in sql
+    assert '_manual_crm_followup": true' in sql
+
+
 def test_next_datetime_takes_precedence():
     connection = StatementConnection()
     reminders.get_due_followups(connection, set())
     sql = str(connection.statements[-1])
-    assert "f_next_datetime" in sql
-    assert "f_datetime" in sql
+    assert "coalesce(follow_ups.f_next_datetime, follow_ups.f_datetime)" in sql.lower()
 
 
 def test_current_active_sales_person_is_resolved():
@@ -147,21 +200,22 @@ def test_existing_notifications_remain_valid():
     assert reminders.notification_table.c.lead_id.nullable is True
 
 
-def test_job_run_twice_uses_follow_up_duplicate_key(monkeypatch):
-    connection = StatementConnection(rows=[DUE_ROW])
-    duplicate = {"value": False}
-    original_execute = connection.execute
-
-    def execute(statement):
-        if statement.is_insert:
-            duplicate["value"] = True
-        if "notification_table" in str(statement):
-            return Result(rows=[(71,)] if duplicate["value"] else [])
-        return original_execute(statement)
-
-    connection.execute = execute
-    monkeypatch.setattr(reminders, "engine", TransactionEngine(connection))
+def test_scheduler_restart_does_not_duplicate_follow_up_notification(monkeypatch):
+    first_connection = StatementConnection(rows=[DUE_ROW])
+    monkeypatch.setattr(
+        reminders, "engine", TransactionEngine(first_connection)
+    )
     first = reminders.run_follow_up_reminder_job()
+
+    restarted_connection = StatementConnection(
+        rows=[DUE_ROW],
+        notification_rows=[(71,)],
+    )
+    monkeypatch.setattr(
+        reminders, "engine", TransactionEngine(restarted_connection)
+    )
     second = reminders.run_follow_up_reminder_job()
+
     assert first["notifications_created"] == 1
     assert second["duplicates_skipped"] == 1
+    assert restarted_connection.inserts == []

@@ -2,6 +2,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import {
+  getCurrentISTMonthYear,
+  getISTCalendarDate,
+  TimestampMetadata,
+} from "../../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const monthNames = [
@@ -63,6 +68,7 @@ type DashboardData = {
     payment_status: string;
     sale_status: string;
     created_at: string | null;
+    timestamp_metadata?: TimestampMetadata;
   }>;
   recent_leads: Array<{
     lead_id: number;
@@ -72,6 +78,7 @@ type DashboardData = {
     sales_person: string;
     lead_status: string;
     created_at: string | null;
+    timestamp_metadata?: TimestampMetadata;
   }>;
 };
 
@@ -132,9 +139,14 @@ function formatPercent(value: number | string | null | undefined) {
   return `${Number(value || 0).toFixed(1)}%`;
 }
 
-function formatDate(value: string | null | undefined) {
+function formatDate(
+  value: string | null | undefined,
+  metadata?: TimestampMetadata,
+) {
   if (!value) return "-";
-  const [date] = value.split("T");
+  const date = metadata?.created_at === "utc-v1"
+    ? getISTCalendarDate(value)
+    : value.split("T")[0];
   if (!date) return "-";
   const [year, month, day] = date.split("-");
   if (!year || !month || !day) return "-";
@@ -153,7 +165,11 @@ function toDonutStyle(entries: Array<{ label: string; value: number; color: stri
 }
 
 function getLocalGreeting() {
-  const hour = new Date().getHours();
+  const hour = Number(new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    hourCycle: "h23",
+    timeZone: "Asia/Kolkata",
+  }).format(new Date()));
   if (hour >= 5 && hour < 12) return "Good Morning";
   if (hour >= 12 && hour < 17) return "Good Afternoon";
   if (hour >= 17 && hour < 21) return "Good Evening";
@@ -164,14 +180,18 @@ export default function AdminDashboardPage() {
   const router = useRouter();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [greeting, setGreeting] = useState("Good Morning");
-  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
-  const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
+  const [selectedMonth, setSelectedMonth] = useState(
+    () => getCurrentISTMonthYear().month,
+  );
+  const [selectedYear, setSelectedYear] = useState(
+    () => getCurrentISTMonthYear().year,
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
 
   const years = useMemo(
     () => {
-      const currentYear = new Date().getFullYear();
+      const currentYear = getCurrentISTMonthYear().year;
       return Array.from({ length: currentYear - 1999 }, (_, index) => currentYear - index);
     },
     [],
@@ -639,7 +659,7 @@ export default function AdminDashboardPage() {
                     <td>{formatCurrency(sale.sale_amount)}</td>
                     <td>{sale.payment_status}</td>
                     <td>{sale.sale_status}</td>
-                    <td>{formatDate(sale.created_at)}</td>
+                    <td>{formatDate(sale.created_at, sale.timestamp_metadata)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -678,7 +698,7 @@ export default function AdminDashboardPage() {
                     <td>{lead.source_name}</td>
                     <td>{lead.sales_person}</td>
                     <td>{lead.lead_status}</td>
-                    <td>{formatDate(lead.created_at)}</td>
+                    <td>{formatDate(lead.created_at, lead.timestamp_metadata)}</td>
                   </tr>
                 ))}
               </tbody>

@@ -19,6 +19,9 @@ class Result:
     def all(self):
         return self.rows
 
+    def scalar_one(self):
+        return len(self.rows)
+
 
 class Connection:
     def __init__(self, rows):
@@ -212,6 +215,74 @@ def test_deleted_sales_persons_are_excluded_from_list(monkeypatch):
     assert response.status_code == 200
     assert [item["user_id"]
             for item in response.json()["sales_persons"]] == [21]
+
+
+def test_admin_sales_person_search_and_status_combine(monkeypatch):
+    rows = [
+        {
+            "user_id": 21,
+            "first_name": "Alex",
+            "last_name": "Agent",
+            "email": "alex@example.com",
+            "phone": "+1 (555) 000-0001",
+            "status": 1,
+        },
+        {
+            "user_id": 22,
+            "first_name": "Jamie",
+            "last_name": "Smith",
+            "email": "jamie@example.com",
+            "phone": "+44 20 7946 0018",
+            "status": 2,
+        },
+    ]
+
+    class RecordingConnection(Connection):
+        def __init__(self):
+            super().__init__(rows)
+            self.statements = []
+
+        def execute(self, statement):
+            self.statements.append(statement)
+            sql = str(statement)
+            params = statement.compile().params
+            if "count(" in sql.lower():
+                return Result(
+                    [row for row in rows
+                     if "alex" in row["first_name"].lower()]
+                )
+            return Result([
+                row for row in rows
+                if "alex" in row["first_name"].lower()
+            ])
+
+    class RecordingEngine(Engine):
+        def __init__(self):
+            self.connection = RecordingConnection()
+
+    engine = RecordingEngine()
+    monkeypatch.setattr(sales_persons, "engine", engine)
+    main.app.dependency_overrides[sales_persons.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).get(
+        "/admin/sales-persons",
+        params={
+            "search": "aLeX",
+            "status": "active",
+            "page": 1,
+            "page_size": 50,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [row["user_id"] for row in response.json()["sales_persons"]] == [21]
+    assert response.json()["total_count"] == 1
+    sql = " ".join(str(statement) for statement in engine.connection.statements)
+    assert "users.first_name" in sql
+    assert "users.last_name" in sql
+    assert "users.email" in sql
+    assert "users.phone" in sql
+    assert "concat_ws" in sql.lower()
 
 
 def create_payload(**overrides):

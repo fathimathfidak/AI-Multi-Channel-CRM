@@ -1,8 +1,13 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import WhatsAppConsentRequest from "../../components/WhatsAppConsentRequest";
+import {
+  formatISTTaskDateTime,
+  formatLegacyTaskDateTime,
+  isStandardizedTimestamp,
+  TimestampMetadata,
+} from "../../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const pageSize = 50;
@@ -20,6 +25,9 @@ type Lead = {
   name: string | null;
   email: string | null;
   phone: string | null;
+  assigned_to_salesperson_id: number | null;
+  assigned_to_name: string | null;
+  assigned_to_is_active: boolean | null;
   source: string | null;
   market_source_id: number | null;
   message: string | null;
@@ -29,6 +37,7 @@ type Lead = {
   priority: string | null;
   created_at: string;
   updated_at: string;
+  timestamp_metadata?: TimestampMetadata;
 };
 
 type LeadsResponse = {
@@ -47,6 +56,12 @@ type SalesPersonOption = {
   first_name: string;
   last_name: string | null;
 };
+
+function formatLeadDate(value: string, metadata?: TimestampMetadata) {
+  return isStandardizedTimestamp(metadata, "created_at")
+    ? formatISTTaskDateTime(value)
+    : formatLegacyTaskDateTime(value);
+}
 
 function buildAdminLeadsQuery(
   page: number,
@@ -100,13 +115,6 @@ type CreateValues = {
 
 const manualLeadSourceName = "Manual Lead imports";
 
-function formatDate(value: string) {
-  return new Intl.DateTimeFormat("en", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(value));
-}
-
 export default function AdminLeads() {
   const router = useRouter();
   const [result, setResult] = useState<LeadsResponse | null>(null);
@@ -122,6 +130,12 @@ export default function AdminLeads() {
   const [filterOptionsError, setFilterOptionsError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [editingLead, setEditingLead] = useState<EditValues | null>(null);
+  const [viewingMessage, setViewingMessage] = useState<
+    Pick<Lead, "lead_id" | "name" | "message"> | null
+  >(null);
+  const messageTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const messageCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wasViewingMessageRef = useRef(false);
   const [createValues, setCreateValues] = useState<CreateValues | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [marketSources, setMarketSources] = useState<LookupOption[]>([]);
@@ -143,6 +157,24 @@ export default function AdminLeads() {
     const timeout = window.setTimeout(() => setSuccessMessage(""), 3000);
     return () => window.clearTimeout(timeout);
   }, [successMessage]);
+
+  useEffect(() => {
+    if (!viewingMessage) {
+      if (wasViewingMessageRef.current) {
+        wasViewingMessageRef.current = false;
+        messageTriggerRef.current?.focus();
+      }
+      return;
+    }
+
+    wasViewingMessageRef.current = true;
+    messageCloseButtonRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setViewingMessage(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [viewingMessage]);
 
   useEffect(() => {
     const token = sessionStorage.getItem("access_token");
@@ -620,29 +652,115 @@ export default function AdminLeads() {
         <div className="leads-table-wrap">
           <table className="leads-table">
             <thead>
-              <tr><th>Lead ID</th><th>Name</th><th>Company</th><th>Email</th><th>Phone</th><th>Source</th><th>Message</th><th>Campaign ID</th><th>Location</th><th>Priority</th><th>Created At</th><th>Updated At</th><th>Actions</th></tr>
+              <tr>
+                <th scope="col">ID</th>
+                <th scope="col">Name</th>
+                <th scope="col">Contacts</th>
+                <th scope="col">Source</th>
+                <th scope="col">Assigned To</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Messages</th>
+                <th scope="col">Actions</th>
+              </tr>
             </thead>
             <tbody>
               {result?.leads.length === 0 ? (
-                <tr><td colSpan={13}>No data available</td></tr>
+                <tr><td colSpan={8}>No data available</td></tr>
               ) : result?.leads.map((lead) => (
-                <tr key={lead.lead_id}>
-                  <td>{lead.lead_id}</td>
-                  <td className="lead-name">{lead.name || "Unnamed lead"}</td>
-                  <td>{lead.company || "-"}</td>
-                  <td>{lead.email || "-"}</td>
-                  <td>{lead.phone || "-"}</td>
-                  <td>{lead.source || "-"}</td>
-                  <td className="lead-message">{lead.message || "-"}</td>
-                  <td>{lead.campaign_id || "-"}</td>
-                  <td>{lead.location || "-"}</td>
+                <tr
+                  key={lead.lead_id}
+                  onClick={() => router.push(`/admin/leads/${lead.lead_id}?tab=summary`)}
+                  style={{ cursor: "pointer" }}
+                >
+                  <td className="lead-id">{lead.lead_id}</td>
+                  <td className="lead-name-cell">
+                    <span className="lead-name" title={lead.name || "Unnamed lead"}>
+                      {lead.name || "Unnamed lead"}
+                    </span>
+                    {lead.company && (
+                      <span className="lead-name-detail" title={lead.company}>
+                        {lead.company}
+                      </span>
+                    )}
+                    {lead.location && (
+                      <span className="lead-name-detail" title={lead.location}>
+                        {lead.location}
+                      </span>
+                    )}
+                  </td>
+                  <td className="lead-contacts">
+                    {lead.phone && (
+                      <span className="lead-contact-phone" title={lead.phone}>
+                        {lead.phone}
+                      </span>
+                    )}
+                    {lead.email && (
+                      <span className="lead-contact-email lead-name-detail" title={lead.email}>
+                        {lead.email}
+                      </span>
+                    )}
+                    {!lead.phone && !lead.email && "-"}
+                  </td>
+                  <td className="lead-source">
+                    <span title={lead.source || undefined}>{lead.source || "-"}</span>
+                    <time className="lead-name-detail" dateTime={lead.created_at}>
+                      {formatLeadDate(lead.created_at, lead.timestamp_metadata)}
+                    </time>
+                  </td>
+                  <td className="lead-assigned-to">
+                    {lead.assigned_to_salesperson_id === null
+                      ? "Unassigned"
+                      : (
+                        <>
+                          {lead.assigned_to_name || "Unknown"}
+                          {lead.assigned_to_is_active === false && " (Inactive)"}
+                        </>
+                      )}
+                  </td>
                   <td><span className={`priority priority-${lead.priority?.toLowerCase() || "unknown"}`}>{lead.priority || "-"}</span></td>
-                  <td>{formatDate(lead.created_at)}</td>
-                  <td>{formatDate(lead.updated_at)}</td>
+                  <td className="lead-message-cell">
+                    <button
+                      className="lead-message-link"
+                      type="button"
+                      aria-label={`View message for ${lead.name || "lead"}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        messageTriggerRef.current = event.currentTarget;
+                        setViewingMessage(lead);
+                      }}
+                    >
+                      View message
+                    </button>
+                  </td>
                   <td className="lead-actions">
-                    <button className="table-action" type="button" onClick={() => openEditor(lead)}>Edit</button>
-                    <button className="table-action table-action-danger" type="button" onClick={() => deleteLead(lead)}>Delete</button>
-                    <WhatsAppConsentRequest leadId={lead.lead_id} />
+                    <button
+                      className="table-action lead-icon-action"
+                      type="button"
+                      aria-label={`Edit ${lead.name || "lead"}`}
+                      title={`Edit ${lead.name || "lead"}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        router.push(`/admin/leads/${lead.lead_id}?tab=settings`);
+                      }}
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m15 5 4 4M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16v4Z" />
+                      </svg>
+                    </button>
+                    <button
+                      className="table-action table-action-danger lead-icon-action"
+                      type="button"
+                      aria-label={`Delete ${lead.name || "lead"}`}
+                      title={`Delete ${lead.name || "lead"}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        deleteLead(lead);
+                      }}
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="M4 7h16M10 11v6M14 11v6M6 7l1 14h10l1-14M9 7V4h6v3" />
+                      </svg>
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -679,6 +797,44 @@ export default function AdminLeads() {
             {saveError && <p className="form-error" role="alert">{saveError}</p>}
             <div className="modal-actions"><button className="modal-cancel" type="button" disabled={isSaving} onClick={() => setEditingLead(null)}>Cancel</button><button className="submit-button" type="submit" disabled={isSaving}>{isSaving ? "Saving..." : "Save changes"}</button></div>
           </form>
+        </div>
+      )}
+      {viewingMessage && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setViewingMessage(null);
+          }}
+        >
+          <section
+            className="edit-modal lead-message-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lead-message-title"
+            aria-describedby="lead-message-content"
+          >
+            <div className="modal-heading">
+              <div>
+                <p id="lead-message-title" className="eyebrow">Lead message</p>
+              </div>
+              <span className="read-only-id">ID {viewingMessage.lead_id}</span>
+            </div>
+            <p id="lead-message-content" className="lead-message-content">
+              {viewingMessage.message || "No message available."}
+            </p>
+            <div className="modal-actions">
+              <button
+                ref={messageCloseButtonRef}
+                className="modal-cancel"
+                type="button"
+                aria-label="Close message"
+                onClick={() => setViewingMessage(null)}
+              >
+                Close
+              </button>
+            </div>
+          </section>
         </div>
       )}
       {createValues && (

@@ -148,7 +148,7 @@ export default function AdminSocialMediaPosts() {
           <button className="submit-button" type="button" onClick={startCreate}>+ Add Social Media Post</button>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
-        <div className={`leads-table-wrap ${styles.tableWrap}`}>
+        <div className={`leads-table-wrap ${styles.tableWrap}`} role="region" aria-label="Social Media Posts table">
           <table className={`leads-table ${styles.table}`}>
             <thead>
               <tr><th>Product</th><th>Platform</th><th>Post ID</th><th>Post Title</th><th>Post URL</th><th>Status</th><th>Actions</th></tr>
@@ -158,16 +158,28 @@ export default function AdminSocialMediaPosts() {
                 <tr><td colSpan={7} className={styles.empty}>No social media posts available.</td></tr>
               ) : posts?.map((post) => (
                 <tr key={post.social_post_id}>
-                  <td className="lead-name">{post.product_name}</td>
+                  <td className={styles.productCell}>{post.product_name}</td>
                   <td>{post.platform}</td>
                   <td className={styles.postId}>{post.external_post_id}</td>
                   <td className={styles.titleCell}>{post.post_title || "-"}</td>
-                  <td className={styles.urlCell}>{post.post_url ? <a href={post.post_url} target="_blank" rel="noreferrer">Open post</a> : "-"}</td>
+                  <td className={styles.urlCell}>{post.post_url ? <a href={post.post_url} target="_blank" rel="noreferrer">{post.post_url}</a> : "-"}</td>
                   <td><span className={`customer-status customer-status-${post.status}`}>{post.status === 1 ? "ACTIVE" : "INACTIVE"}</span></td>
                   <td>
                     <div className={styles.actions}>
-                      <button type="button" className="table-action" onClick={() => editPost(post.social_post_id)}>Edit</button>
-                      <button type="button" className="table-action" onClick={() => deletePost(post)}>Delete</button>
+                      <button type="button" className={styles.iconButton} onClick={() => editPost(post.social_post_id)} aria-label={`Edit ${post.platform} post ${post.external_post_id}`} title="Edit post">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
+                        </svg>
+                      </button>
+                      <button type="button" className={styles.iconButton} onClick={() => deletePost(post)} aria-label={`Delete ${post.platform} post ${post.external_post_id}`} title="Delete post">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M3 6h18" />
+                          <path d="M8 6V4h8v2" />
+                          <path d="m19 6-1 14H6L5 6" />
+                          <path d="M10 11v5M14 11v5" />
+                        </svg>
+                      </button>
                     </div>
                   </td>
                 </tr>

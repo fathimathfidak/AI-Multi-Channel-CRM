@@ -1,0 +1,136 @@
+.adminTableWrap.adminTableWrap {
+  overflow-x: hidden;
+}
+
+.adminTableWrap .adminTable {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.adminTableWrap .adminTable th,
+.adminTableWrap .adminTable td {
+  padding: 0.72rem 0.65rem;
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.adminTableWrap .adminTable th {
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+}
+
+.adminTableWrap .adminTable td {
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.adminTableWrap .adminTable th:nth-child(1),
+.adminTableWrap .adminTable td:nth-child(1) {
+  width: 17%;
+}
+
+.adminTableWrap .adminTable th:nth-child(2),
+.adminTableWrap .adminTable td:nth-child(2) {
+  width: 17%;
+}
+
+.adminTableWrap .adminTable th:nth-child(3),
+.adminTableWrap .adminTable td:nth-child(3) {
+  width: 12%;
+}
+
+.adminTableWrap .adminTable th:nth-child(4),
+.adminTableWrap .adminTable td:nth-child(4) {
+  width: 9%;
+}
+
+.adminTableWrap .adminTable th:nth-child(5),
+.adminTableWrap .adminTable td:nth-child(5) {
+  width: 10%;
+}
+
+.adminTableWrap .adminTable th:nth-child(6),
+.adminTableWrap .adminTable td:nth-child(6) {
+  width: 20%;
+}
+
+.adminTableWrap .adminTable th:nth-child(6),
+.adminTableWrap .adminTable td:nth-child(6) {
+  white-space: normal;
+}
+
+.adminTableWrap .adminTable td:not(.lead-id):not(.lead-actions):not(:nth-child(6)) {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.adminTableWrap .adminTable th:nth-child(7),
+.adminTableWrap .adminTable td:nth-child(7) {
+  width: 15%;
+}
+
+.adminTableWrap .adminTable td:last-child {
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.iconButton {
+  display: inline-flex;
+  width: 2rem;
+  min-width: 2rem;
+  height: 2rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid #dfe8e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #356453;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.iconButton svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.iconButton:hover:not(:disabled) {
+  border-color: #b7d4c6;
+  background: #f3faf6;
+}
+
+.iconButton:focus-visible {
+  outline: 3px solid rgba(59, 154, 123, 0.35);
+  outline-offset: 2px;
+}
+
+.iconButton:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.successMessage {
+  margin: 0 0 0.75rem;
+  color: #24704e;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 900px) {
+  .adminTableWrap.adminTableWrap {
+    overflow-x: auto;
+  }
+
+  .adminTableWrap .adminTable {
+    min-width: 900px;
+  }
+}

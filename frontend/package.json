@@ -4,6 +4,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "build:test": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-test.ps1",
     "start": "next start",
     "lint": "next lint",
     "test:e2e": "playwright test"

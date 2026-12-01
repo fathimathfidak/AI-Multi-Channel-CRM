@@ -5,9 +5,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 
 from backend.auth import admin_user
+from backend.date_time import (
+    attach_timestamp_metadata,
+    opt_in_utc_timestamp_metadata,
+    utc_now_naive,
+)
 from backend.database import (
     engine,
     notification_table,
@@ -51,6 +56,7 @@ class TaskResponse(BaseModel):
     completed_at: datetime | None
     assigned_by: int
     assigned_by_name: str
+    timestamp_metadata: dict[str, str] = Field(default_factory=dict)
 
 
 def _task_response(row: Any) -> dict[str, Any]:
@@ -72,6 +78,7 @@ def _task_response(row: Any) -> dict[str, Any]:
             f'{row["assigned_by_first_name"]} '
             f'{row["assigned_by_last_name"] or ""}'
         ).strip(),
+        timestamp_metadata=row.get("timestamp_metadata", {}),
     ).model_dump(mode="json")
 
 
@@ -178,6 +185,12 @@ def list_tasks(
 ) -> dict[str, list[dict[str, Any]]]:
     with engine.connect() as connection:
         rows = connection.execute(_task_statement()).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            rows,
+            "task_id",
+        )
         rows = [dict(row, assigned_to_name=_assigned_to_name(
             connection, row["assigned_to"])) for row in rows]
     return {"tasks": [_task_response(row) for row in rows]}
@@ -191,7 +204,7 @@ def create_task(
     title = task.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="Task title is required")
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     values = {
         "assigned_to": task.assigned_to,
         "title": title,
@@ -204,6 +217,7 @@ def create_task(
         "assigned_by": user["user_id"],
     }
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         _validate_references(connection, task)
         result = connection.execute(insert(tasks_table).values(**values))
         task_id = int(result.inserted_primary_key[0])
@@ -226,6 +240,12 @@ def create_task(
             ))
         row = connection.execute(_task_statement(task_id)).mappings().one()
         row = dict(row)
+        row = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            [row],
+            "task_id",
+        )[0]
         row["assigned_to_name"] = _assigned_to_name(
             connection, row["assigned_to"])
     return {"task": _task_response(row)}
@@ -240,6 +260,12 @@ def get_task(
         row = connection.execute(_task_statement(task_id)).mappings().first()
         if row is not None:
             row = dict(row)
+            row = attach_timestamp_metadata(
+                connection,
+                "public.tasks",
+                [row],
+                "task_id",
+            )[0]
             row["assigned_to_name"] = _assigned_to_name(
                 connection, row["assigned_to"])
     if row is None:
@@ -253,7 +279,7 @@ def update_task(
     changes: TaskInput,
     _user: dict[str, Any] = Depends(admin_user),
 ) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     values = changes.model_dump(exclude={"status"})
     values["title"] = changes.title.strip()
     if not values["title"]:
@@ -263,6 +289,7 @@ def update_task(
     )
     values["status"] = changes.status
     with engine.begin() as connection:
+        opt_in_utc_timestamp_metadata(connection)
         _validate_references(connection, changes)
         result = connection.execute(update(tasks_table).where(
             tasks_table.c.task_id == task_id,
@@ -271,6 +298,33 @@ def update_task(
             raise HTTPException(status_code=404, detail="Task not found")
         row = connection.execute(_task_statement(task_id)).mappings().one()
         row = dict(row)
+        row = attach_timestamp_metadata(
+            connection,
+            "public.tasks",
+            [row],
+            "task_id",
+        )[0]
         row["assigned_to_name"] = _assigned_to_name(
             connection, row["assigned_to"])
     return {"task": _task_response(row)}
+
+
+@router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_task(
+    task_id: int,
+    _user: dict[str, Any] = Depends(admin_user),
+) -> None:
+    with engine.begin() as connection:
+        task = connection.execute(select(tasks_table.c.task_id).where(
+            tasks_table.c.task_id == task_id,
+        ).with_for_update()).first()
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        connection.execute(delete(notification_table).where(
+            notification_table.c.task_id == task_id,
+        ))
+        result = connection.execute(delete(tasks_table).where(
+            tasks_table.c.task_id == task_id,
+        ))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Task not found")

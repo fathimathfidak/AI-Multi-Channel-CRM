@@ -24,6 +24,7 @@ from backend.config import (
     whatsapp_graph_api_version,
     whatsapp_webhook_verify_token,
 )
+from backend.date_time import opt_in_utc_timestamp_metadata_cursor
 from backend.lead_assignment import assign_lead_and_notify
 from backend.lead_phone_identity import (
     lock_canonical_phone,
@@ -394,14 +395,16 @@ def _create_lead(
 ) -> int | None:
     market_source_id = _whatsapp_market_source_id(cursor)
 
+    opt_in_utc_timestamp_metadata_cursor(cursor)
     cursor.execute(
         """
         INSERT INTO public.leads
             (name, phone, canonical_phone, source, message, market_source_id,
              created_at, updated_at)
         VALUES (%(name)s, %(phone)s, %(canonical_phone)s, %(source)s,
-                %(message)s, %(market_source_id)s, CURRENT_TIMESTAMP,
-                CURRENT_TIMESTAMP)
+                %(message)s, %(market_source_id)s,
+                timezone('UTC', CURRENT_TIMESTAMP),
+                timezone('UTC', CURRENT_TIMESTAMP))
         ON CONFLICT (canonical_phone)
             WHERE canonical_phone IS NOT NULL DO NOTHING
         RETURNING lead_id
@@ -416,6 +419,7 @@ def _create_lead(
         },
     )
     row = cursor.fetchone()
+    cursor.execute("SET LOCAL crm.timestamp_convention = ''")
     if row is None:
         return None
     return int(row[0])
@@ -470,7 +474,10 @@ def _insert_message(
                  message_sales_person_id, whatsapp_connection_id,
                  whatsapp_referral)
             VALUES (%(messages)s,
-                    COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
+                    COALESCE(
+                        %(message_datetime)s,
+                        timezone('UTC', CURRENT_TIMESTAMP)
+                    ),
                     %(message_lead_id)s, %(message_sales_person_id)s,
                     %(connection_id)s, %(whatsapp_referral)s)
             RETURNING 1
@@ -484,7 +491,10 @@ def _insert_message(
                 (messages, message_datetime, message_lead_id,
                  message_sales_person_id, whatsapp_referral)
             VALUES (%(messages)s,
-                    COALESCE(%(message_datetime)s, CURRENT_TIMESTAMP),
+                    COALESCE(
+                        %(message_datetime)s,
+                        timezone('UTC', CURRENT_TIMESTAMP)
+                    ),
                     %(message_lead_id)s, %(message_sales_person_id)s,
                     %(whatsapp_referral)s)
             RETURNING 1

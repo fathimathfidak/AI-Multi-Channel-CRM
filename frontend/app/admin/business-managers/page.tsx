@@ -32,6 +32,9 @@ export default function AdminBusinessManagers() {
   const [successMessage, setSuccessMessage] = useState("");
   const successTimeout = useRef<number | null>(null);
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [searchInput, setSearchInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("all");
 
   useEffect(() => {
     const message = sessionStorage.getItem("admin-business-manager-success");
@@ -106,7 +109,56 @@ export default function AdminBusinessManagers() {
       return;
     }
     try {
-      const response = await fetch(`${apiUrl}/admin/business-managers?page=${page}&page_size=50&include_archived=${includeArchived}`, {
+      if (/^\d+$/.test(search)) {
+        const allManagers: BusinessManager[] = [];
+        let currentPage = 1;
+        let hasNextPage = true;
+        while (hasNextPage) {
+          const params = new URLSearchParams({
+            page: String(currentPage),
+            page_size: "50",
+            include_archived: String(includeArchived),
+            status,
+          });
+          const response = await fetch(`${apiUrl}/admin/business-managers?${params.toString()}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (response.status === 401) {
+            sessionStorage.removeItem("access_token");
+            router.replace("/");
+            return;
+          }
+          if (!response.ok) throw new Error();
+          const body: Result = await response.json();
+          allManagers.push(...body.business_managers);
+          hasNextPage = body.has_next;
+          currentPage += 1;
+        }
+        const matches = allManagers.filter((manager) =>
+          String(manager.user_id).includes(search)
+          || (manager.phone ?? "").replace(/\D/g, "").includes(search)
+        );
+        const totalPages = Math.ceil(matches.length / 50);
+        setResult({
+          business_managers: matches.slice((page - 1) * 50, page * 50),
+          current_page: page,
+          page_size: 50,
+          total_count: matches.length,
+          has_next: page < totalPages,
+          has_previous: page > 1,
+        });
+        setError("");
+        return;
+      }
+
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: "50",
+        include_archived: String(includeArchived),
+        status,
+      });
+      if (search) params.set("search", search);
+      const response = await fetch(`${apiUrl}/admin/business-managers?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (response.status === 401) {
@@ -122,7 +174,24 @@ export default function AdminBusinessManagers() {
     }
   }
 
-  useEffect(() => { loadManagers(); }, [page, includeArchived]);
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timeout);
+  }, [searchInput]);
+
+  useEffect(() => { loadManagers(); }, [page, includeArchived, search, status]);
+
+  function clearFilters() {
+    setSearchInput("");
+    setSearch("");
+    setStatus("all");
+    setPage(1);
+  }
+
+  const hasActiveFilters = Boolean(searchInput.trim() || status !== "all");
 
   if (!result && !error) return <main className="loading-screen">Loading Business Managers...</main>;
 
@@ -139,6 +208,39 @@ export default function AdminBusinessManagers() {
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
       {successMessage && <p className="success-message" role="status">{successMessage}</p>}
+      <div className="person-filter-panel" aria-label="Filter Business Managers">
+        <label className="person-filter-search">
+          Search Business Managers
+          <input
+            type="search"
+            value={searchInput}
+            placeholder="Search by name, email, or phone..."
+            onChange={(event) => setSearchInput(event.target.value)}
+          />
+        </label>
+        <label>
+          Status
+          <select
+            value={status}
+            onChange={(event) => {
+              setStatus(event.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="all">All</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select>
+        </label>
+        <button
+          className="lead-filter-reset"
+          type="button"
+          onClick={clearFilters}
+          disabled={!hasActiveFilters}
+        >
+          Clear Filters
+        </button>
+      </div>
       <div className="leads-table-wrap">
         <table className="leads-table sales-persons-table">
           <thead><tr><th>USER ID</th><th>FIRST NAME</th><th>LAST NAME</th><th>EMAIL</th><th>PHONE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>

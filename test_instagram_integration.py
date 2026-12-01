@@ -43,6 +43,7 @@ class IntegrationConnection:
         self.states = {}
         self.accounts = {}
         self.posts = {}
+        self.social_post_update_sql = None
         self.products = {10: "Fortuner", 11: "Dining table"}
         self.next_account_id = 1
         self.next_post_id = 1
@@ -173,7 +174,12 @@ class IntegrationConnection:
                 if post else None
             )
         if "UPDATE public.social_media_posts SET product_id" in sql:
-            post = self.posts[values["post_id"]]
+            self.social_post_update_sql = sql
+            post = next(
+                item
+                for item in self.posts.values()
+                if item["social_post_id"] == values["post_id"]
+            )
             post.update({
                 "product_id": values["product_id"],
                 "social_account_id": values["account_id"],
@@ -611,6 +617,21 @@ def test_media_maps_to_product_and_disconnect_keeps_mapping(monkeypatch):
             "timestamp": "2026-10-03T00:00:00Z",
             "caption": "Fortuner listing",
         }),
+        response({
+            "data": [{
+                "id": "media-9",
+                "media_type": "IMAGE",
+                "permalink": "https://instagram.test/9",
+                "timestamp": "2026-10-03T00:00:00Z",
+            }],
+        }),
+        response({
+            "id": "media-9",
+            "media_type": "IMAGE",
+            "permalink": "https://instagram.test/9",
+            "timestamp": "2026-10-03T00:00:00Z",
+            "caption": "Fortuner listing",
+        }),
     ])
     monkeypatch.setattr(
         instagram.requests, "get", lambda *_args, **_kwargs: next(
@@ -622,11 +643,20 @@ def test_media_maps_to_product_and_disconnect_keeps_mapping(monkeypatch):
         "/admin/settings/integrations/instagram/media/media-9/map",
         json={"social_account_id": 1, "product_id": 10},
     )
+    remapped = client.post(
+        "/admin/settings/integrations/instagram/media/media-9/map",
+        json={"social_account_id": 1, "product_id": 10},
+    )
     disconnected = client.post(
         "/admin/settings/integrations/instagram/1/disconnect")
 
     assert mapped.status_code == 200
+    assert remapped.status_code == 200
     assert mapped.json()["product_id"] == 10
+    assert (
+        "updated_at = timezone('UTC', CURRENT_TIMESTAMP)"
+        in engine.connection.social_post_update_sql
+    )
     assert engine.connection.posts["media-9"]["social_account_id"] == 1
     assert disconnected.status_code == 200
     assert engine.connection.posts["media-9"]["product_id"] == 10

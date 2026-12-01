@@ -41,23 +41,6 @@ def cors_origins() -> list[str]:
     return [origin.strip() for origin in value.split(",") if origin.strip()]
 
 
-def assignment_reminder_intervals() -> tuple[int, int]:
-    """Return configured minutes after assignment for call and message reminders."""
-    try:
-        call_minutes = int(
-            os.getenv("ASSIGNMENT_CALL_REMINDER_MINUTES", "1440"))
-        message_minutes = int(
-            os.getenv("ASSIGNMENT_MESSAGE_REMINDER_MINUTES", "2880"))
-    except ValueError as error:
-        raise RuntimeError(
-            "Assignment reminder intervals must be positive integers"
-        ) from error
-    if call_minutes <= 0 or message_minutes <= 0:
-        raise RuntimeError(
-            "Assignment reminder intervals must be positive integers")
-    return call_minutes, message_minutes
-
-
 def whatsapp_initial_auto_reply_enabled() -> bool:
     """Return whether the initial WhatsApp automatic reply is explicitly enabled."""
     value = os.getenv("WHATSAPP_INITIAL_AUTO_REPLY_ENABLED", "false")

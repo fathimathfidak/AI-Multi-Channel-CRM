@@ -77,6 +77,7 @@ class FakeCursor:
         self.followup_sequences = []
         self.followup_stages = []
         self.staff_revocation_exists = False
+        self.rowcount = 1
 
     def __enter__(self):
         return self

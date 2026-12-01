@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { formatISTDateTime } from "../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 
@@ -28,16 +29,14 @@ type SendResult = {
 };
 
 function formatDate(value: string) {
-  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`;
-  return new Intl.DateTimeFormat("en-US", {
+  return formatISTDateTime(value, {
     day: "2-digit",
     month: "short",
     year: "numeric",
     hour: "numeric",
     minute: "2-digit",
     hour12: true,
-    timeZone: "Asia/Kolkata",
-  }).format(new Date(timestamp));
+  }, "en-US");
 }
 
 function messageFromError(value: unknown, fallback: string) {

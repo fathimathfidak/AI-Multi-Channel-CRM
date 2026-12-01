@@ -85,6 +85,8 @@ def test_monthly_sales_report_uses_existing_fields_and_bounds(monkeypatch):
     assert test_engine.connection.parameters == {
         "start_date": datetime(2026, 9, 1),
         "end_date": datetime(2026, 10, 1),
+        "standardized_start": 1788201000.0,
+        "standardized_end": 1790793000.0,
     }
     assert "p.product_id = s.product_id" in test_engine.connection.statement
     assert "l.lead_id = s.lead_id" in test_engine.connection.statement

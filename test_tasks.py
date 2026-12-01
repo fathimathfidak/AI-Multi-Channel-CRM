@@ -42,6 +42,18 @@ TASK_ROW = {
 }
 
 
+def test_task_response_preserves_timestamp_convention_string():
+    row = {
+        **TASK_ROW,
+        "assigned_to_name": "Aisha Agent",
+        "timestamp_metadata": {"created_at": "utc-v1"},
+    }
+
+    assert tasks._task_response(row)["timestamp_metadata"] == {
+        "created_at": "utc-v1"
+    }
+
+
 class Result:
     def __init__(self, rows=None, row=None, scalar=None, inserted_id=91,
                  rowcount=None):
@@ -86,6 +98,8 @@ class TaskConnection:
         self.task_insert = None
         self.notification_inserts = []
         self.update_statement = None
+        self.delete_statements = []
+        self.task_exists = True
 
     def __enter__(self):
         return self
@@ -95,12 +109,17 @@ class TaskConnection:
 
     def execute(self, statement):
         sql = str(statement)
+        if statement.is_delete:
+            self.delete_statements.append(statement)
+            return Result(rowcount=1)
         if statement.is_insert:
             if "notification_table" in sql:
                 self.notification_inserts.append(statement)
             else:
                 self.task_insert = statement
             return Result()
+        if "FOR UPDATE" in sql:
+            return Result(row=(91,) if self.task_exists else None)
         if statement.is_update:
             self.update_statement = statement
             return Result(rowcount=1)
@@ -268,4 +287,44 @@ def test_non_admin_cannot_manage_tasks():
 
     main.app.dependency_overrides[tasks.admin_user] = reject_non_admin
     response = TestClient(main.app).get("/admin/tasks")
+    assert response.status_code == 403
+
+
+def test_admin_delete_removes_task_and_only_linked_notifications(monkeypatch):
+    engine = TaskEngine()
+    monkeypatch.setattr(tasks, "engine", engine)
+
+    response = TestClient(main.app).delete("/admin/tasks/91")
+
+    assert response.status_code == 204
+    assert len(engine.connection.delete_statements) == 2
+    notification_delete, task_delete = engine.connection.delete_statements
+    assert "DELETE FROM notification_table" in str(notification_delete)
+    assert "notification_table.task_id" in str(notification_delete)
+    assert set(notification_delete.compile().params.values()) == {91}
+    assert "DELETE FROM tasks" in str(task_delete)
+    assert "tasks.task_id" in str(task_delete)
+    assert set(task_delete.compile().params.values()) == {91}
+
+
+def test_admin_delete_returns_not_found_without_deleting_notifications(
+    monkeypatch,
+):
+    engine = TaskEngine()
+    engine.connection.task_exists = False
+    monkeypatch.setattr(tasks, "engine", engine)
+
+    response = TestClient(main.app).delete("/admin/tasks/999")
+
+    assert response.status_code == 404
+    assert engine.connection.delete_statements == []
+
+
+def test_non_admin_cannot_delete_tasks():
+    def reject_non_admin():
+        raise HTTPException(
+            status_code=403, detail="Administrator access required")
+
+    main.app.dependency_overrides[tasks.admin_user] = reject_non_admin
+    response = TestClient(main.app).delete("/admin/tasks/91")
     assert response.status_code == 403

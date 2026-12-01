@@ -1,6 +1,16 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import {
+  datetimeLocalToUtcIso,
+  formatISTDateTime,
+  getCurrentISTDateTimeLocal,
+  isStandardizedTimestamp,
+  toBrowserDateTimeLocal,
+  toISTDateTimeLocal,
+  TimestampMetadata,
+} from "../../../lib/dateTime";
+import styles from "./sales.module.css";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 
@@ -33,9 +43,10 @@ type Sale = {
   description: string;
   created_at: string;
   created_by: string;
+  timestamp_metadata?: TimestampMetadata;
 };
 
-type SaleForm = Omit<Sale, "sale_id" | "product_name" | "cost_price" | "invoice_id" | "created_at" | "created_by">;
+type SaleForm = Omit<Sale, "sale_id" | "product_name" | "cost_price" | "invoice_id" | "created_at" | "created_by" | "timestamp_metadata">;
 
 const blankForm: SaleForm = {
   product_id: "",
@@ -69,11 +80,18 @@ function authHeaders() {
   return { Authorization: `Bearer ${sessionStorage.getItem("access_token")}` };
 }
 
-function formatDate(value: string) {
+function formatDate(value: string, standardized = false) {
+  if (standardized) return formatISTDateTime(value);
   return new Intl.DateTimeFormat("en", {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(new Date(value));
+}
+
+function saleDateTimeForForm(sale: Sale) {
+  return isStandardizedTimestamp(sale.timestamp_metadata, "created_at")
+    ? toISTDateTimeLocal(sale.created_at)
+    : toBrowserDateTimeLocal(sale.created_at);
 }
 
 function money(value: string) {
@@ -90,6 +108,7 @@ export default function AdminSales() {
   const [saleStatuses, setSaleStatuses] = useState<StatusOption[]>([]);
   const [paymentStatuses, setPaymentStatuses] = useState<StatusOption[]>([]);
   const [form, setForm] = useState<SaleForm>(blankForm);
+  const [saleDateTime, setSaleDateTime] = useState("");
   const [editingSaleId, setEditingSaleId] = useState<number | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -168,9 +187,14 @@ export default function AdminSales() {
   }, [paymentMethod, paymentStatus, query, saleStatus, sales]);
 
   const paymentMethods = Array.from(new Set(sales.map((sale) => sale.payment_method).filter(Boolean)));
+  const leadNames = useMemo(
+    () => new Map(leads.map((lead) => [String(lead.id), lead.name])),
+    [leads],
+  );
 
   function openCreate() {
     setEditingSaleId(null);
+    setSaleDateTime(getCurrentISTDateTimeLocal());
     setForm({
       ...blankForm,
       sale_status: String(saleStatuses[0]?.id ?? ""),
@@ -182,8 +206,18 @@ export default function AdminSales() {
   }
 
   function openEdit(sale: Sale) {
-    const { sale_id: _saleId, product_name: _productName, cost_price: _costPrice, invoice_id: _invoiceId, created_at: _createdAt, created_by: _createdBy, ...values } = sale;
+    const {
+      sale_id: _saleId,
+      product_name: _productName,
+      cost_price: _costPrice,
+      invoice_id: _invoiceId,
+      created_at: _createdAt,
+      created_by: _createdBy,
+      timestamp_metadata: _timestampMetadata,
+      ...values
+    } = sale;
     setEditingSaleId(sale.sale_id);
+    setSaleDateTime(saleDateTimeForForm(sale));
     setForm(values);
     setNotice("");
     setIsFormOpen(true);
@@ -196,20 +230,58 @@ export default function AdminSales() {
   async function saveSale(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError("");
+    let selectedCreatedAt: string;
+    try {
+      selectedCreatedAt = datetimeLocalToUtcIso(saleDateTime);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Enter a valid Sale Date & Time.");
+      return;
+    }
+
+    const salePayload = {
+      ...form,
+      product_id: Number(form.product_id),
+      lead_id: Number(form.lead_id),
+      sale_status: Number(form.sale_status),
+      payment_status: Number(form.payment_status),
+      sale_paid: form.sale_paid || null,
+      sale_due: form.sale_due || null,
+      sale_tax: form.sale_tax || null,
+      sale_discount: form.sale_discount || null,
+      payment_method: form.payment_method || null,
+      description: form.description || null,
+    };
+
     if (editingSaleId !== null) {
       const previous = sales.find((item) => item.sale_id === editingSaleId);
-      const sale: Sale = {
-        ...form,
-        sale_id: editingSaleId,
-        product_name: previous?.product_name ?? null,
-        cost_price: previous?.cost_price ?? "",
-        invoice_id: previous?.invoice_id ?? "",
-        created_at: previous?.created_at ?? new Date().toISOString(),
-        created_by: previous?.created_by ?? "",
-      };
-      setSales((current) => current.map((item) => item.sale_id === editingSaleId ? sale : item));
-      setNotice("Sale updated in this view.");
-      setIsFormOpen(false);
+      const dateChanged = previous
+        ? saleDateTime !== saleDateTimeForForm(previous)
+        : true;
+      const updatePayload: Record<string, unknown> = { ...salePayload };
+      if (dateChanged) updatePayload.created_at = selectedCreatedAt;
+
+      setIsSaving(true);
+      try {
+        const response = await fetch(`${apiUrl}/admin/sales/${editingSaleId}`, {
+          method: "PATCH",
+          headers: { ...authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify(updatePayload),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Sale could not be updated.");
+        setIsFormOpen(false);
+        setNotice("Sale updated.");
+        try {
+          await loadSales();
+        } catch (error) {
+          setPageError(error instanceof Error ? error.message : "Sales could not be refreshed.");
+        }
+        void loadSalesPipeline();
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : "Sale could not be updated.");
+      } finally {
+        setIsSaving(false);
+      }
       return;
     }
 
@@ -219,17 +291,8 @@ export default function AdminSales() {
         method: "POST",
         headers: { ...authHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify({
-          ...form,
-          product_id: Number(form.product_id),
-          lead_id: Number(form.lead_id),
-          sale_status: Number(form.sale_status),
-          payment_status: Number(form.payment_status),
-          sale_paid: form.sale_paid || null,
-          sale_due: form.sale_due || null,
-          sale_tax: form.sale_tax || null,
-          sale_discount: form.sale_discount || null,
-          payment_method: form.payment_method || null,
-          description: form.description || null,
+          ...salePayload,
+          created_at: selectedCreatedAt,
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -303,15 +366,95 @@ export default function AdminSales() {
       </div>
 
       <div className="sales-table-heading"><span>{filteredSales.length} {filteredSales.length === 1 ? "sale" : "sales"}</span><span className="sales-ui-note">Local preview</span></div>
-      <div className="leads-table-wrap sales-table-wrap">
-        <table className="leads-table sales-table">
-          <thead><tr><th>SALE ID</th><th>PRODUCT</th><th>COST PRICE</th><th>LEAD ID</th><th>INVOICE ID</th><th>SALE PRICE</th><th>SALE PAID</th><th>SALE DUE</th><th>SALE TAX</th><th>SALE STATUS</th><th>PAYMENT STATUS</th><th>PAYMENT METHOD</th><th>DESCRIPTION</th><th>DATE</th><th>ACTIONS</th></tr></thead>
+      <div className={styles.tableWrap} role="region" aria-label="Sales table">
+        <table className={styles.table}>
+          <colgroup>
+            <col className={styles.idColumn} />
+            <col className={styles.productColumn} />
+            <col className={styles.costColumn} />
+            <col className={styles.leadColumn} />
+            <col className={styles.invoiceColumn} />
+            <col className={styles.salePriceColumn} />
+            <col className={styles.paidColumn} />
+            <col className={styles.dueColumn} />
+            <col className={styles.taxColumn} />
+            <col className={styles.statusColumn} />
+            <col className={styles.paymentColumn} />
+            <col className={styles.actionsColumn} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Product</th>
+              <th scope="col">Cost Price</th>
+              <th scope="col">Lead</th>
+              <th scope="col">Invoice ID</th>
+              <th scope="col">Sale Price</th>
+              <th scope="col">Paid</th>
+              <th scope="col">Due</th>
+              <th scope="col">Tax</th>
+              <th scope="col">Status</th>
+              <th scope="col">Payment</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
           <tbody>
-            {filteredSales.length === 0 ? <tr><td className="sales-empty" colSpan={15}>No sales available</td></tr> : filteredSales.map((sale) => (
+            {filteredSales.length === 0 ? <tr><td className={styles.emptyCell} colSpan={12}>No sales available</td></tr> : filteredSales.map((sale) => (
               <tr key={sale.sale_id}>
-                <td className="sales-id">{sale.sale_id}</td><td>{sale.product_name || "-"}</td><td>{money(sale.cost_price)}</td><td>{sale.lead_id || "-"}</td><td>{sale.invoice_id || "-"}</td><td>{money(sale.sale_price)}</td><td>{money(sale.sale_paid)}</td><td>{money(sale.sale_due)}</td><td>{money(sale.sale_tax)}</td>
-                <td><span className={`sales-badge sale-status-${sale.sale_status}`}>{displaySaleStatus(Number(sale.sale_status), statusLabel(sale.sale_status, saleStatuses))}</span></td><td><span className={`sales-badge payment-status-${sale.payment_status}`}>{displayStatus(statusLabel(sale.payment_status, paymentStatuses))}</span></td><td>{sale.payment_method || "-"}</td><td className="sales-description">{sale.description || "-"}</td><td>{formatDate(sale.created_at)}</td>
-                <td className="lead-actions"><button className="table-action" type="button" onClick={() => openEdit(sale)}>Edit</button><button className="table-action table-action-danger" type="button" onClick={() => deleteSale(sale)}>Delete</button></td>
+                <td className={styles.idCell}>
+                  <strong>{sale.sale_id}</strong>
+                  <time dateTime={sale.created_at}>{formatDate(
+                    sale.created_at,
+                    sale.timestamp_metadata?.created_at === "utc-v1",
+                  )}</time>
+                </td>
+                <td>{sale.product_name || "-"}</td>
+                <td>{money(sale.cost_price)}</td>
+                <td>{leadNames.get(sale.lead_id) || "-"}</td>
+                <td>{sale.invoice_id || "-"}</td>
+                <td>{money(sale.sale_price)}</td>
+                <td>{money(sale.sale_paid)}</td>
+                <td>{money(sale.sale_due)}</td>
+                <td>{money(sale.sale_tax)}</td>
+                <td>
+                  <span className={`${styles.statusBadge} sale-status-${sale.sale_status}`}>
+                    {displaySaleStatus(Number(sale.sale_status), statusLabel(sale.sale_status, saleStatuses))}
+                  </span>
+                </td>
+                <td>
+                  <div className={styles.paymentCell}>
+                    <span className={`${styles.statusBadge} payment-status-${sale.payment_status}`}>
+                      {displayStatus(statusLabel(sale.payment_status, paymentStatuses))}
+                    </span>
+                    <span>{sale.payment_method || "-"}</span>
+                  </div>
+                </td>
+                <td>
+                  <div className={styles.actionsCell}>
+                    <button
+                      className={styles.actionButton}
+                      type="button"
+                      aria-label={`Edit sale ${sale.sale_id}`}
+                      title={`Edit sale ${sale.sale_id}`}
+                      onClick={() => openEdit(sale)}
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m15 5 4 4M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16v4Z" />
+                      </svg>
+                    </button>
+                    <button
+                      className={`${styles.actionButton} ${styles.deleteButton}`}
+                      type="button"
+                      aria-label={`Delete sale ${sale.sale_id}`}
+                      title={`Delete sale ${sale.sale_id}`}
+                      onClick={() => deleteSale(sale)}
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="M4 7h16M10 11v6M14 11v6M6 7l1 14h10l1-14M9 7V4h6v3" />
+                      </svg>
+                    </button>
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
@@ -326,6 +469,7 @@ export default function AdminSales() {
             <label>Lead<select value={form.lead_id} onChange={(event) => updateField("lead_id", event.target.value)} required><option value="">Select a lead</option>{leads.map((lead) => <option key={lead.id} value={String(lead.id)}>{lead.company || lead.name || `Lead #${lead.id}`}</option>)}</select></label>
             <label>Product<select value={form.product_id} onChange={(event) => updateField("product_id", event.target.value)} required><option value="">Select a product</option>{products.map((product) => <option key={product.id} value={String(product.id)}>{product.label || `Product #${product.id}`}</option>)}</select></label>
             <label>Sale Price<input type="number" min="0" step="0.01" value={form.sale_price} onChange={(event) => updateField("sale_price", event.target.value)} required /></label>
+            <label>Sale Date &amp; Time<input type="datetime-local" value={saleDateTime} onChange={(event) => setSaleDateTime(event.target.value)} required /></label>
             <label>Paid<input type="number" min="0" step="0.01" value={form.sale_paid} onChange={(event) => updateField("sale_paid", event.target.value)} /></label>
             <label>Due<input type="number" min="0" step="0.01" value={form.sale_due} onChange={(event) => updateField("sale_due", event.target.value)} /></label>
             <label>Tax<input type="number" min="0" step="0.01" value={form.sale_tax} onChange={(event) => updateField("sale_tax", event.target.value)} /></label>

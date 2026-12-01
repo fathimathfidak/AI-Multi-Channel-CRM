@@ -343,6 +343,16 @@ class StaffConnection:
             return Result(row=(12,))
         if "SELECT lead_id" in sql and "FROM public.leads" in sql:
             return Result(row=(params.get("lead_id", 101),))
+        if (
+            sql.strip().startswith("SELECT 1")
+            and "FROM public.lead_assignments AS assignment" in sql
+        ):
+            if (
+                params["lead_id"] == 101
+                and params["sales_person_id"] == 22
+            ):
+                return Result(row=(1,))
+            return Result()
         if "latest.provider_event_at AS latest_inbound_at" in sql:
             self.manual_identity_sql = sql
             if (
@@ -535,6 +545,33 @@ def test_business_manager_sees_only_assigned_sales_persons(monkeypatch):
             for person in response.json()["sales_persons"]] == [22]
 
 
+def test_business_manager_sales_person_search_and_status_are_scoped(monkeypatch):
+    engine = StaffEngine()
+    monkeypatch.setattr(staff, "engine", engine)
+    main.app.dependency_overrides[staff.business_manager_user] = lambda: BM
+
+    response = TestClient(main.app).get(
+        "/staff/business-manager/sales-persons",
+        params={
+            "search": "555",
+            "status": "active",
+            "page": 1,
+            "page_size": 50,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [person["user_id"]
+            for person in response.json()["sales_persons"]] == [22]
+    assert response.json()["total_count"] == 1
+    sql = " ".join(engine.connection.executed_statements)
+    assert "business_manager_assignments.business_manager_id" in sql
+    assert "business_manager_assignments.unassigned_at IS NULL" in sql
+    assert "users.user_type_id" in sql
+    assert "users.phone" in sql
+    assert "concat_ws" in sql.lower()
+
+
 def test_business_manager_cannot_view_unassigned_sales_person_by_url(
     monkeypatch,
 ):
@@ -572,6 +609,41 @@ def test_sales_person_sees_only_own_assigned_leads(monkeypatch):
     assert response.json()["leads"][0]["lead_id"] == 101
     lead_query = engine.connection.executed_statements[1]
     assert "leads.canonical_phone" not in lead_query
+    assert "current_lead_assignment.assigned_at DESC NULLS LAST" in lead_query
+    assert "current_lead_assignment.id DESC" in lead_query
+    assert "assigned_to_salesperson_id" not in lead_query
+    assert "assigned_to_name" not in lead_query
+    assert "assigned_to_is_active" not in lead_query
+
+
+FORBIDDEN_ASSIGNED_TO_FIELDS = {
+    "assigned_to_salesperson_id",
+    "assigned_to_salesperson_name",
+    "assigned_to_name",
+    "assigned_to_is_active",
+}
+
+
+def assert_no_assignment_metadata(value):
+    if isinstance(value, dict):
+        assert not (
+            set(value.keys()) & FORBIDDEN_ASSIGNED_TO_FIELDS
+        )
+        for nested in value.values():
+            assert_no_assignment_metadata(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            assert_no_assignment_metadata(nested)
+
+
+def test_sales_person_lead_json_never_exposes_assigned_to_metadata(monkeypatch):
+    monkeypatch.setattr(staff, "engine", StaffEngine())
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+
+    response = TestClient(main.app).get("/staff/sales-person/leads")
+
+    assert response.status_code == 200
+    assert_no_assignment_metadata(response.json())
 
 
 def test_sales_person_leads_combine_filters_with_active_assignment_scope(
@@ -603,6 +675,7 @@ def test_sales_person_leads_combine_filters_with_active_assignment_scope(
         assert "leads.created_at" in sql
         assert "lead_assignments.user_id" in sql
         assert "lead_assignments.unassigned_at IS NULL" in sql
+        assert "current_lead_assignment.assigned_at DESC NULLS LAST" in sql
 
     count_params, lead_params = engine.connection.executed_parameters
     assert "%Jamie Smith%" in count_params.values()
@@ -664,6 +737,35 @@ def test_sales_person_can_read_assigned_lead_messages(monkeypatch):
         "is_outgoing": False,
         "sender": "Lead",
     }]
+    assert_no_assignment_metadata(response.json())
+
+
+def test_sales_person_lead_related_read_responses_exclude_assignment_metadata(
+    monkeypatch,
+):
+    monkeypatch.setattr(staff, "engine", StaffEngine())
+    monkeypatch.setattr(
+        staff,
+        "whatsapp_embedded_signup_enabled",
+        lambda: False,
+    )
+    main.app.dependency_overrides[staff.sales_person_user] = lambda: SALES
+    client = TestClient(main.app)
+
+    responses = [
+        client.get("/staff/sales-person/leads"),
+        client.get("/staff/sales-person/leads/101/messages"),
+        client.get(
+            "/staff/sales-person/leads/101/whatsapp-conversations"
+        ),
+        client.get(
+            "/staff/sales-person/leads/101/message-window"
+        ),
+    ]
+
+    for response in responses:
+        assert response.status_code == 200
+        assert_no_assignment_metadata(response.json())
 
 
 def test_sales_person_messages_identify_persisted_outgoing_reply(monkeypatch):
@@ -731,12 +833,20 @@ def test_sales_person_cannot_read_or_reply_to_another_sales_person_lead(
     client = TestClient(main.app)
 
     messages = client.get("/staff/sales-person/leads/101/messages")
+    conversations = client.get(
+        "/staff/sales-person/leads/101/whatsapp-conversations"
+    )
+    message_window = client.get(
+        "/staff/sales-person/leads/101/message-window"
+    )
     reply = client.post(
         "/staff/sales-person/leads/101/messages",
         json={"message": "Unauthorized attempt"},
     )
 
     assert messages.status_code == 404
+    assert conversations.status_code == 404
+    assert message_window.status_code == 404
     assert reply.status_code == 404
     assert calls == []
 

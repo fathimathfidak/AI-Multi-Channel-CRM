@@ -20,6 +20,7 @@ from backend.config import (
     meta_leads_webhook_verify_token,
 )
 from backend.database import engine
+from backend.date_time import opt_in_utc_timestamp_metadata_cursor
 from backend.lead_assignment import assign_lead_and_notify
 from backend.lead_phone_identity import (
     classify_lead_phone_rows,
@@ -171,6 +172,7 @@ def _save_lead_to_crm(lead_data: dict[str, str | None]) -> bool:
             if source_row is None:
                 raise RuntimeError("Meta Ads market source is not configured")
 
+            opt_in_utc_timestamp_metadata_cursor(cursor)
             cursor.execute(
                 """
                 INSERT INTO public.leads

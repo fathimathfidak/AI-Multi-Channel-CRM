@@ -1,0 +1,11 @@
+[Unit]
+Description=CRM Sales Person follow-up reminder check
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ec2-user
+WorkingDirectory=/home/ec2-user/crm-test
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/ec2-user/crm-test/app
+ExecStart=/home/ec2-user/crm-test/venv/bin/python -m backend.follow_up_reminders

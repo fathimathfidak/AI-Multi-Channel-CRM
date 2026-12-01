@@ -13,6 +13,10 @@ from backend.database import (
     google_business_accounts_table,
     google_reviews_table,
 )
+from backend.date_time import (
+    attach_timestamp_metadata,
+    opt_in_utc_timestamp_metadata,
+)
 
 router = APIRouter(prefix="/api/google", tags=["Google Auth & Reviews"])
 
@@ -60,6 +64,7 @@ async def get_valid_access_token(acc, client: httpx.AsyncClient) -> str:
             new_tokens = refresh_res.json()
             access_token = new_tokens["access_token"]
             with engine.begin() as conn:
+                opt_in_utc_timestamp_metadata(conn)
                 conn.execute(
                     update(google_business_accounts_table)
                     .where(google_business_accounts_table.c.id == acc.id)
@@ -153,6 +158,7 @@ async def sync_reviews_task(user_id: int):
         star_map = {"FIVE": 5.0, "FOUR": 4.0, "THREE": 3.0, "TWO": 2.0, "ONE": 1.0}
 
         with engine.begin() as conn:
+            opt_in_utc_timestamp_metadata(conn)
             conn.execute(
                 update(google_business_accounts_table)
                 .where(google_business_accounts_table.c.user_id == user_id)
@@ -244,12 +250,14 @@ async def google_callback(
                 update_data["refresh_token"] = tokens["refresh_token"]
 
             if existing_acc:
+                opt_in_utc_timestamp_metadata(conn)
                 conn.execute(
                     update(google_business_accounts_table)
                     .where(google_business_accounts_table.c.user_id == user_id)
                     .values(**update_data)
                 )
             else:
+                opt_in_utc_timestamp_metadata(conn)
                 conn.execute(
                     insert(google_business_accounts_table).values(
                         user_id=user_id,
@@ -270,6 +278,7 @@ async def google_callback(
             ).returning(users_table.c.user_id)
             user_id = conn.execute(insert_user).scalar_one()
 
+            opt_in_utc_timestamp_metadata(conn)
             conn.execute(
                 insert(google_business_accounts_table).values(
                     user_id=user_id,
@@ -302,6 +311,12 @@ def get_user_reviews(user_id: int):
         )
         rows = conn.execute(stmt).fetchall()
         reviews = [dict(row._mapping) for row in rows]
+        reviews = attach_timestamp_metadata(
+            conn,
+            "public.google_reviews",
+            reviews,
+            "id",
+        )
 
     return {"reviews": reviews, "total": len(reviews)}
 
@@ -386,6 +401,7 @@ async def sync_google_reviews(user_id: int):
     saved_count = 0
 
     with engine.begin() as conn:
+        opt_in_utc_timestamp_metadata(conn)
         conn.execute(
             update(google_business_accounts_table)
             .where(google_business_accounts_table.c.user_id == user_id)

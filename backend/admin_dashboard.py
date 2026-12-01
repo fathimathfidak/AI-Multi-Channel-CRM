@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, TypedDict
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 
 from backend.auth import admin_user
+from backend.date_time import (
+    IST,
+    attach_timestamp_metadata,
+    timestamp_calendar_date_sql,
+    timestamp_range_sql,
+)
 from backend.database import engine
 from backend.sales import get_sales_pipeline
 
@@ -21,8 +27,18 @@ class HotLeadData(TypedDict):
 
 
 def _default_year_month() -> tuple[int, int | None]:
-    now = datetime.utcnow()
+    now = datetime.now(IST)
     return now.year, now.month
+
+
+def _standardized_epoch_bounds(
+    start: datetime,
+    end: datetime,
+) -> tuple[float, float]:
+    return (
+        start.replace(tzinfo=IST).astimezone(timezone.utc).timestamp(),
+        end.replace(tzinfo=IST).astimezone(timezone.utc).timestamp(),
+    )
 
 
 def _period_bounds(period: str, month: int | None, year: int | None) -> tuple[datetime, datetime]:
@@ -90,64 +106,73 @@ def get_dashboard_data(
 ) -> dict[str, Any]:
     """Build the analytics payload for the admin dashboard from real CRM tables."""
     start, end = _period_bounds(period, month, year)
+    standardized_start_epoch, standardized_end_epoch = (
+        _standardized_epoch_bounds(start, end)
+    )
+    period_parameters = {
+        "start_date": start,
+        "end_date": end,
+        "standardized_start_epoch": standardized_start_epoch,
+        "standardized_end_epoch": standardized_end_epoch,
+    }
 
     summary_query = text(
-        """
+        f"""
         /* summary */
         SELECT
             (
                 SELECT COUNT(*)
-                FROM public.leads
-                WHERE created_at >= :start_date AND created_at < :end_date
+                FROM public.leads AS lead
+                WHERE {timestamp_range_sql("public.leads", "lead.lead_id", "lead.created_at", "created_at")}
             ) AS total_leads,
             (
                 SELECT COUNT(*)
-                FROM public.sales
-                WHERE created_at >= :start_date AND created_at < :end_date
+                FROM public.sales AS sale
+                WHERE {timestamp_range_sql("public.sales", "sale.sale_id", "sale.created_at", "created_at")}
             ) AS total_sales,
             (
-                SELECT COALESCE(SUM(sale_price), 0)
-                FROM public.sales
-                WHERE created_at >= :start_date AND created_at < :end_date
+                SELECT COALESCE(SUM(sale.sale_price), 0)
+                FROM public.sales AS sale
+                WHERE {timestamp_range_sql("public.sales", "sale.sale_id", "sale.created_at", "created_at")}
             ) AS total_revenue,
             (
-                SELECT COALESCE(SUM(COALESCE(sale_due, sale_price - COALESCE(sale_paid, 0))), 0)
-                FROM public.sales
-                WHERE created_at >= :start_date AND created_at < :end_date
+                SELECT COALESCE(SUM(COALESCE(sale.sale_due, sale.sale_price - COALESCE(sale.sale_paid, 0))), 0)
+                FROM public.sales AS sale
+                WHERE {timestamp_range_sql("public.sales", "sale.sale_id", "sale.created_at", "created_at")}
             ) AS outstanding_amount,
             (
-                SELECT COALESCE(SUM(sale_paid), 0)
-                FROM public.sales
-                WHERE created_at >= :start_date AND created_at < :end_date
+                SELECT COALESCE(SUM(sale.sale_paid), 0)
+                FROM public.sales AS sale
+                WHERE {timestamp_range_sql("public.sales", "sale.sale_id", "sale.created_at", "created_at")}
             ) AS paid_amount,
             (
                 SELECT COUNT(*)
-                FROM public.users
-                WHERE user_type_id = 3
-                  AND created_at >= :start_date AND created_at < :end_date
+                FROM public.users AS person
+                WHERE person.user_type_id = 3
+                  AND {timestamp_range_sql("public.users", "person.user_id", "person.created_at", "created_at")}
             ) AS total_sales_persons,
             (
                 SELECT COUNT(*)
-                FROM public.users
-                WHERE user_type_id = 2
-                  AND created_at >= :start_date AND created_at < :end_date
+                FROM public.users AS person
+                WHERE person.user_type_id = 2
+                  AND {timestamp_range_sql("public.users", "person.user_id", "person.created_at", "created_at")}
             ) AS total_business_managers,
             (
                 SELECT COUNT(*)
-                FROM public.products
-                WHERE created_at >= :start_date AND created_at < :end_date
+                FROM public.products AS product
+                WHERE {timestamp_range_sql("public.products", "product.product_id", "product.created_at", "created_at")}
             ) AS total_products
         """
     )
 
     hot_lead_query = text(
-        """
+        f"""
         /* hot_lead */
         SELECT l.name, COUNT(s.sale_id) AS completed_sales_count
         FROM public.sales AS s
         JOIN public.leads AS l ON l.lead_id = s.lead_id
         WHERE s.sale_status = 3
-          AND s.created_at >= :start_date AND s.created_at < :end_date
+          AND {timestamp_range_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
         GROUP BY l.lead_id, l.name
         ORDER BY completed_sales_count DESC, l.lead_id ASC
         LIMIT 1
@@ -155,7 +180,7 @@ def get_dashboard_data(
     )
 
     monthly_sales_query = text(
-        """
+        f"""
         /* monthly_sales */
         WITH months AS (
             SELECT 1 AS month_number, 'Jan' AS month_label UNION ALL
@@ -168,8 +193,14 @@ def get_dashboard_data(
                COALESCE(SUM(s.sale_price), 0) AS revenue
         FROM months m
         LEFT JOIN public.sales s
-            ON EXTRACT(MONTH FROM s.created_at) = m.month_number
-           AND EXTRACT(YEAR FROM s.created_at) = :selected_year
+            ON (
+                (
+                    {timestamp_calendar_date_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
+                    IS NOT NULL
+                    AND EXTRACT(MONTH FROM {timestamp_calendar_date_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}) = m.month_number
+                    AND EXTRACT(YEAR FROM {timestamp_calendar_date_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}) = :selected_year
+                )
+            )
         WHERE m.month_number BETWEEN 1 AND 12
         GROUP BY m.month_number, m.month_label
         ORDER BY m.month_number
@@ -177,7 +208,7 @@ def get_dashboard_data(
     )
 
     daily_sales_query = text(
-        """
+        f"""
         /* monthly_sales */
         WITH days AS (
             SELECT generate_series(
@@ -191,28 +222,28 @@ def get_dashboard_data(
                COALESCE(SUM(s.sale_price), 0) AS revenue
         FROM days
         LEFT JOIN public.sales s
-            ON s.created_at >= days.trend_date
-           AND s.created_at < days.trend_date + INTERVAL '1 day'
+            ON {timestamp_calendar_date_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
+               = days.trend_date
         GROUP BY days.trend_date
         ORDER BY days.trend_date
         """
     )
 
     leads_by_source_query = text(
-        """
+        f"""
         /* leads_by_source */
         SELECT ms.name AS source_name, COUNT(l.lead_id) AS lead_count
         FROM public.leads l
         LEFT JOIN public.market_sources ms
             ON ms.market_source_id = l.market_source_id
-        WHERE l.created_at >= :start_date AND l.created_at < :end_date
+        WHERE {timestamp_range_sql("public.leads", "l.lead_id", "l.created_at", "created_at")}
         GROUP BY ms.market_source_id, ms.name
         ORDER BY lead_count DESC, ms.name ASC
         """
     )
 
     lead_conversion_query = text(
-        """
+        f"""
         /* lead_conversion */
         WITH lead_summary AS (
             SELECT
@@ -223,11 +254,11 @@ def get_dashboard_data(
             LEFT JOIN public.lead_assignments la
                 ON la.lead_id = l.lead_id
                AND la.unassigned_at IS NULL
-               AND la.assigned_at >= :start_date AND la.assigned_at < :end_date
+               AND {timestamp_range_sql("public.lead_assignments", "la.id", "la.assigned_at", "assigned_at")}
             LEFT JOIN public.sales s
                 ON s.lead_id = l.lead_id
-               AND s.created_at >= :start_date AND s.created_at < :end_date
-            WHERE l.created_at >= :start_date AND l.created_at < :end_date
+               AND {timestamp_range_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
+            WHERE {timestamp_range_sql("public.leads", "l.lead_id", "l.created_at", "created_at")}
         )
         SELECT *,
                CASE
@@ -239,14 +270,14 @@ def get_dashboard_data(
     )
 
     sales_by_product_query = text(
-        """
+        f"""
         /* sales_by_product */
         SELECT p.product_name, COUNT(s.sale_id) AS sales_count,
                COALESCE(SUM(s.sale_price), 0) AS revenue
         FROM public.sales s
         LEFT JOIN public.products p
             ON p.product_id = s.product_id
-        WHERE s.created_at >= :start_date AND s.created_at < :end_date
+        WHERE {timestamp_range_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
         GROUP BY p.product_id, p.product_name
         ORDER BY revenue DESC, sales_count DESC, p.product_name ASC
         LIMIT 10
@@ -254,20 +285,20 @@ def get_dashboard_data(
     )
 
     payment_status_query = text(
-        """
+        f"""
         /* payment_status */
         SELECT ps."values" AS payment_label, COUNT(s.sale_id) AS payment_count
         FROM public.sales s
         LEFT JOIN public.payment_status ps
             ON ps.id = s.payment_status
-        WHERE s.created_at >= :start_date AND s.created_at < :end_date
+        WHERE {timestamp_range_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
         GROUP BY ps.id, ps."values"
         ORDER BY payment_count DESC, payment_label ASC
         """
     )
 
     recent_sales_query = text(
-        """
+        f"""
         /* recent_sales */
         SELECT s.sale_id, p.product_name,
                CONCAT_WS(' ', sales_user.first_name, sales_user.last_name) AS sales_person,
@@ -288,14 +319,14 @@ def get_dashboard_data(
             ORDER BY la.assigned_at DESC
             LIMIT 1
         ) sales_user ON TRUE
-        WHERE s.created_at >= :start_date AND s.created_at < :end_date
+        WHERE {timestamp_range_sql("public.sales", "s.sale_id", "s.created_at", "created_at")}
         ORDER BY s.created_at DESC, s.sale_id DESC
         LIMIT 8
         """
     )
 
     recent_leads_query = text(
-        """
+        f"""
         /* recent_leads */
         SELECT l.lead_id, l.name, l.phone,
                ms.name AS source_name,
@@ -316,7 +347,7 @@ def get_dashboard_data(
             ORDER BY la.assigned_at DESC
             LIMIT 1
         ) assigned_user ON TRUE
-        WHERE l.created_at >= :start_date AND l.created_at < :end_date
+        WHERE {timestamp_range_sql("public.leads", "l.lead_id", "l.created_at", "created_at")}
         ORDER BY l.created_at DESC, l.lead_id DESC
         LIMIT 8
         """
@@ -325,7 +356,7 @@ def get_dashboard_data(
     with engine.connect() as connection:
         summary = connection.execute(
             summary_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().first()
         sales_pipeline = get_sales_pipeline(
             connection,
@@ -334,11 +365,11 @@ def get_dashboard_data(
         )
         hot_lead = connection.execute(
             hot_lead_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().first()
         sales_trend_query = daily_sales_query if period == "month" else monthly_sales_query
         sales_trend_parameters = (
-            {"start_date": start, "end_date": end}
+            period_parameters
             if period == "month"
             else {"selected_year": year or _default_year_month()[0]}
         )
@@ -348,28 +379,40 @@ def get_dashboard_data(
         ).mappings().all()
         leads_by_source = connection.execute(
             leads_by_source_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().all()
         lead_conversion_row = connection.execute(
             lead_conversion_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().first()
         sales_by_product = connection.execute(
             sales_by_product_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().all()
         payment_status = connection.execute(
             payment_status_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().all()
         recent_sales = connection.execute(
             recent_sales_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().all()
         recent_leads = connection.execute(
             recent_leads_query,
-            {"start_date": start, "end_date": end},
+            period_parameters,
         ).mappings().all()
+        recent_sales = attach_timestamp_metadata(
+            connection,
+            "public.sales",
+            recent_sales,
+            "sale_id",
+        )
+        recent_leads = attach_timestamp_metadata(
+            connection,
+            "public.leads",
+            recent_leads,
+            "lead_id",
+        )
 
     summary_values = dict(summary) if summary else {}
     summary_data = {
@@ -435,6 +478,7 @@ def get_dashboard_data(
             "payment_status": row.get("payment_status") or "-",
             "sale_status": row.get("sale_status") or "-",
             "created_at": _normalize_datetime_value(row.get("created_at")),
+            "timestamp_metadata": row.get("timestamp_metadata", {}),
         }
         for row in recent_sales
     ]
@@ -448,6 +492,7 @@ def get_dashboard_data(
             "sales_person": row.get("sales_person") or "Unassigned",
             "lead_status": row.get("lead_status") or "Unassigned",
             "created_at": _normalize_datetime_value(row.get("created_at")),
+            "timestamp_metadata": row.get("timestamp_metadata", {}),
         }
         for row in recent_leads
     ]
@@ -456,7 +501,7 @@ def get_dashboard_data(
         "period": {
             "mode": period,
             "year": year or _default_year_month()[0],
-            "month": month or (datetime.utcnow().month if period == "month" else None),
+            "month": month or (datetime.now(IST).month if period == "month" else None),
             "start_date": start.isoformat(),
             "end_date": end.isoformat(),
         },

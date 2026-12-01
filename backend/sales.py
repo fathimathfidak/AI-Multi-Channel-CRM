@@ -11,6 +11,15 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from backend.auth import admin_user
+from backend.date_time import (
+    attach_timestamp_metadata,
+    normalize_datetime_input,
+    opt_in_utc_timestamp_metadata,
+    timestamp_bound_sql,
+    timestamp_range_sql,
+    utc_naive,
+    utc_now_naive,
+)
 from backend.database import engine
 
 
@@ -24,15 +33,72 @@ def get_sales_pipeline(
 ) -> dict[str, int]:
     lead_filters = []
     sales_filters = []
-    parameters: dict[str, datetime] = {}
+    parameters: dict[str, Any] = {}
     if start_date is not None:
-        lead_filters.append("AND l.created_at >= :start_date")
-        sales_filters.append("AND s.created_at >= :start_date")
         parameters["start_date"] = start_date
     if end_date is not None:
-        lead_filters.append("AND l.created_at < :end_date")
-        sales_filters.append("AND s.created_at < :end_date")
         parameters["end_date"] = end_date
+    if start_date is not None and end_date is not None:
+        lead_filters.append(
+            "AND " + timestamp_range_sql(
+                "public.leads",
+                "l.lead_id",
+                "l.created_at",
+                "created_at",
+            )
+        )
+        sales_filters.append(
+            "AND " + timestamp_range_sql(
+                "public.sales",
+                "s.sale_id",
+                "s.created_at",
+                "created_at",
+            )
+        )
+        parameters["standardized_start_epoch"] = (
+            normalize_datetime_input(start_date).timestamp()
+        )
+        parameters["standardized_end_epoch"] = (
+            normalize_datetime_input(end_date).timestamp()
+        )
+    elif start_date is not None:
+        for filters, entity_name, record_id, timestamp in (
+            (lead_filters, "public.leads", "l.lead_id", "l.created_at"),
+            (sales_filters, "public.sales", "s.sale_id", "s.created_at"),
+        ):
+            filters.append(
+                "AND " + timestamp_bound_sql(
+                    entity_name,
+                    record_id,
+                    timestamp,
+                    "created_at",
+                    ">=",
+                    "start_date",
+                    "standardized_start_epoch",
+                )
+            )
+        parameters["standardized_start_epoch"] = (
+            normalize_datetime_input(start_date).timestamp()
+        )
+    elif end_date is not None:
+        for filters, entity_name, record_id, timestamp in (
+            (lead_filters, "public.leads", "l.lead_id", "l.created_at"),
+            (sales_filters, "public.sales", "s.sale_id", "s.created_at"),
+        ):
+            filters.append(
+                "AND " + timestamp_bound_sql(
+                    entity_name,
+                    record_id,
+                    timestamp,
+                    "created_at",
+                    "<",
+                    "end_date",
+                    "standardized_end_epoch",
+                )
+            )
+        parameters["standardized_end_epoch"] = (
+            normalize_datetime_input(end_date).timestamp()
+        )
 
     statement = text(
         f"""
@@ -76,6 +142,7 @@ def get_sales_pipeline(
 class SaleCreate(BaseModel):
     product_id: int
     lead_id: int
+    created_at: datetime | None = None
     sale_price: Decimal = Field(ge=0)
     sale_paid: Decimal | None = Field(default=None, ge=0)
     sale_due: Decimal | None = Field(default=None, ge=0)
@@ -87,8 +154,24 @@ class SaleCreate(BaseModel):
     description: str | None = None
 
 
+class SaleUpdate(BaseModel):
+    product_id: int | None = None
+    lead_id: int | None = None
+    created_at: datetime | None = None
+    sale_price: Decimal | None = Field(default=None, ge=0)
+    sale_paid: Decimal | None = Field(default=None, ge=0)
+    sale_due: Decimal | None = Field(default=None, ge=0)
+    sale_tax: Decimal | None = Field(default=None, ge=0)
+    sale_discount: Decimal | None = Field(default=None, ge=0)
+    sale_status: int | None = None
+    payment_status: int | None = None
+    payment_method: str | None = Field(default=None, max_length=100)
+    description: str | None = None
+
+
 def _sale_response(row: Any) -> dict[str, Any]:
     result = dict(row)
+    result["timestamp_metadata"] = row.get("timestamp_metadata", {})
     for field in (
         "product_id", "cost_price", "lead_id", "invoice_id",
         "sale_price", "sale_paid",
@@ -120,6 +203,12 @@ def list_sales(
     )
     with engine.connect() as connection:
         rows = connection.execute(statement).mappings().all()
+        rows = attach_timestamp_metadata(
+            connection,
+            "public.sales",
+            rows,
+            "sale_id",
+        )
     return {"sales": [_sale_response(row) for row in rows]}
 
 
@@ -173,18 +262,26 @@ def create_sale(
         INSERT INTO public.sales
             (product_id, lead_id, invoice_id, sale_price, sale_paid, sale_due,
              sale_tax, sale_discount, sale_status, payment_status,
-             payment_method, description, created_by)
+             payment_method, description, created_at, created_by)
         VALUES
             (:product_id, :lead_id, :invoice_id, :sale_price, :sale_paid,
              :sale_due, :sale_tax, :sale_discount, :sale_status,
-             :payment_status, :payment_method, :description, :created_by)
-        RETURNING sale_id, invoice_id
+             :payment_status, :payment_method, :description, :created_at,
+             :created_by)
+        RETURNING sale_id, invoice_id, created_at
         """
     )
     values = sale.model_dump()
-    values.update({"invoice_id": invoice_id, "created_by": user["user_id"]})
+    values.update({
+        "created_at": utc_naive(values["created_at"])
+        if values["created_at"] is not None
+        else utc_now_naive(),
+        "invoice_id": invoice_id,
+        "created_by": user["user_id"],
+    })
     try:
         with engine.begin() as connection:
+            opt_in_utc_timestamp_metadata(connection)
             created = connection.execute(statement, values).mappings().first()
     except IntegrityError as error:
         raise HTTPException(
@@ -201,4 +298,80 @@ def create_sale(
     return {
         "sale_id": created["sale_id"],
         "invoice_id": created["invoice_id"],
+        "created_at": created["created_at"],
+        "timestamp_metadata": {"created_at": "utc-v1"},
+    }
+
+
+@router.patch("/{sale_id}")
+def update_sale(
+    sale_id: int,
+    changes: SaleUpdate,
+    _user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    values = changes.model_dump(exclude_unset=True)
+    if not values:
+        raise HTTPException(status_code=422, detail="No sale fields provided")
+    if "created_at" in values:
+        if values["created_at"] is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Sale Date & Time cannot be empty",
+            )
+        values["created_at"] = utc_naive(values["created_at"])
+
+    allowed_fields = (
+        "product_id",
+        "lead_id",
+        "created_at",
+        "sale_price",
+        "sale_paid",
+        "sale_due",
+        "sale_tax",
+        "sale_discount",
+        "sale_status",
+        "payment_status",
+        "payment_method",
+        "description",
+    )
+    assignments = ", ".join(
+        f"{field} = :{field}"
+        for field in allowed_fields
+        if field in values
+    )
+    values["sale_id"] = sale_id
+    statement = text(
+        f"""
+        UPDATE public.sales
+        SET {assignments}
+        WHERE sale_id = :sale_id
+        RETURNING sale_id, created_at
+        """
+    )
+    try:
+        with engine.begin() as connection:
+            if "created_at" in values:
+                opt_in_utc_timestamp_metadata(connection)
+            updated = connection.execute(statement, values).mappings().first()
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Sale not found")
+            updated_rows = attach_timestamp_metadata(
+                connection,
+                "public.sales",
+                [updated],
+                "sale_id",
+            )
+    except IntegrityError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Select valid lead, product, sale status, and payment "
+                "status values."
+            ),
+        ) from error
+
+    return {
+        "sale_id": updated_rows[0]["sale_id"],
+        "created_at": updated_rows[0]["created_at"],
+        "timestamp_metadata": updated_rows[0]["timestamp_metadata"],
     }

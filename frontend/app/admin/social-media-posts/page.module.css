@@ -21,42 +21,143 @@
 }
 
 .tableWrap {
-  max-height: min(68vh, 48rem);
+  max-height: none;
+  overflow-x: hidden;
+  overflow-y: visible;
 }
 
 .table {
-  min-width: 980px;
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.table th,
+.table td {
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.table th {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  white-space: normal;
+  text-align: left;
 }
 
 .table td {
-  vertical-align: middle;
+  line-height: 1.45;
+}
+
+.table th:nth-child(1),
+.table td:nth-child(1) {
+  width: 20%;
+}
+
+.table th:nth-child(2),
+.table td:nth-child(2) {
+  width: 10%;
+}
+
+.table th:nth-child(3),
+.table td:nth-child(3) {
+  width: 13%;
+}
+
+.table th:nth-child(4),
+.table td:nth-child(4) {
+  width: 19%;
+}
+
+.table th:nth-child(5),
+.table td:nth-child(5) {
+  width: 20%;
+}
+
+.table th:nth-child(6),
+.table td:nth-child(6) {
+  width: 8%;
+  text-align: center;
+}
+
+.table th:nth-child(7),
+.table td:nth-child(7) {
+  width: 10%;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.productCell {
+  color: #26342d;
+  font-weight: 700;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .postId {
   color: #326b49 !important;
   font-weight: 700;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .titleCell {
-  max-width: 18rem;
-  white-space: normal !important;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .urlCell {
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .urlCell a {
   color: #326b49;
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 
 .actions {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  justify-content: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.iconButton {
+  display: inline-flex;
+  width: 2rem;
+  min-width: 2rem;
+  height: 2rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid #dfe8e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #356453;
+  cursor: pointer;
+}
+
+.iconButton svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.iconButton:hover {
+  border-color: #b7d4c6;
+  background: #f3faf6;
+}
+
+.iconButton:focus-visible {
+  outline: 3px solid rgba(59, 154, 123, 0.35);
+  outline-offset: 2px;
 }
 
 .empty {
@@ -149,6 +250,14 @@
 }
 
 @media (max-width: 700px) {
+  .tableWrap {
+    overflow-x: auto;
+  }
+
+  .table {
+    min-width: 900px;
+  }
+
   .page {
     gap: 1rem;
   }

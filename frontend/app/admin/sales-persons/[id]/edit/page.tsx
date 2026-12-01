@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
+import { formatISTDateTime } from "../../../../../lib/dateTime";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 const namePattern = /^\p{L}+(?: +\p{L}+)*$/u;
@@ -19,12 +20,10 @@ type SalesPerson = {
 };
 
 function formatDate(value: string) {
-  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`;
-  return new Intl.DateTimeFormat("en", {
+  return formatISTDateTime(value, {
     dateStyle: "medium",
     timeStyle: "short",
-    timeZone: "Asia/Kolkata",
-  }).format(new Date(timestamp));
+  }, "en");
 }
 
 export default function EditSalesPerson() {
