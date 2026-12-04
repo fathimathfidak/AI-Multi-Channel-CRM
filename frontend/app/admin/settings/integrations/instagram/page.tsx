@@ -114,6 +114,22 @@ export default function InstagramIntegrationPage() {
     }
   }
 
+  async function subscribeInstagramComments(account: InstagramAccount) {
+    setBusy(true);
+    setError("");
+    try {
+      await requestJson(
+        `/admin/settings/integrations/instagram/${account.social_account_id}/subscribe-comments`,
+        { method: "POST" },
+      );
+      setNotice(`Comment events subscribed for @${account.username}.`);
+    } catch (subscriptionError) {
+      setError(subscriptionError instanceof Error ? subscriptionError.message : "Unable to subscribe Instagram comment events.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function disconnectInstagram(account: InstagramAccount) {
     if (!window.confirm(`Disconnect @${account.username}? Existing Product mappings will remain.`)) return;
     setBusy(true);
@@ -189,6 +205,7 @@ export default function InstagramIntegrationPage() {
                   <span><strong>@{account.username}</strong><small>{account.account_type} · ID {account.external_account_id_masked}</small></span>
                   <span className={styles.connectedBadge}>Connected</span>
                 </button>
+                <button className="table-action" type="button" disabled={busy} onClick={() => subscribeInstagramComments(account)}>Subscribe comment events</button>
                 <button className="table-action" type="button" disabled={busy} onClick={() => disconnectInstagram(account)}>Disconnect</button>
               </article>
             ))}

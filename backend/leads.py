@@ -39,6 +39,7 @@ from backend.lead_phone_identity import (
     find_lead_by_canonical_phone,
     lock_canonical_phone,
 )
+from backend.lead_scoring.v1.service import refresh_lead_safely
 from backend.whatsapp_phone import (
     canonicalize_legacy_phone,
     canonicalize_phone,
@@ -298,6 +299,7 @@ def create_admin_lead(
     finally:
         connection.close()
 
+    refresh_lead_safely(lead_id)
     return {"created": True, "lead_id": lead_id}
 
 
@@ -956,6 +958,8 @@ def update_admin_lead(
             status_code=409,
             detail="Phone number already belongs to another lead.",
         ) from error
+    if "market_source_id" in values:
+        refresh_lead_safely(lead_id)
     return {"updated": True, "lead_id": lead_id}
 
 

@@ -21,6 +21,7 @@ from backend.date_time import (
     utc_now_naive,
 )
 from backend.database import engine
+from backend.lead_scoring.v1.service import refresh_lead_safely
 
 
 router = APIRouter(prefix="/admin/sales", tags=["sales"])
@@ -295,6 +296,7 @@ def create_sale(
         raise HTTPException(
             status_code=500, detail="Sale could not be created"
         )
+    refresh_lead_safely(int(values["lead_id"]))
     return {
         "sale_id": created["sale_id"],
         "invoice_id": created["invoice_id"],
@@ -345,11 +347,23 @@ def update_sale(
         UPDATE public.sales
         SET {assignments}
         WHERE sale_id = :sale_id
-        RETURNING sale_id, created_at
+        RETURNING sale_id, created_at, lead_id, sale_status
         """
     )
     try:
         with engine.begin() as connection:
+            previous = connection.execute(
+                text(
+                    """
+                    SELECT lead_id, sale_status
+                    FROM public.sales
+                    WHERE sale_id = :sale_id
+                    """
+                ),
+                {"sale_id": sale_id},
+            ).mappings().first()
+            if previous is None:
+                raise HTTPException(status_code=404, detail="Sale not found")
             if "created_at" in values:
                 opt_in_utc_timestamp_metadata(connection)
             updated = connection.execute(statement, values).mappings().first()
@@ -370,8 +384,18 @@ def update_sale(
             ),
         ) from error
 
+    updated = updated_rows[0]
+    if (
+        previous["lead_id"] != updated["lead_id"]
+        or previous["sale_status"] != updated["sale_status"]
+    ):
+        if previous["lead_id"] is not None:
+            refresh_lead_safely(int(previous["lead_id"]))
+        if updated["lead_id"] is not None:
+            refresh_lead_safely(int(updated["lead_id"]))
+
     return {
-        "sale_id": updated_rows[0]["sale_id"],
-        "created_at": updated_rows[0]["created_at"],
-        "timestamp_metadata": updated_rows[0]["timestamp_metadata"],
+        "sale_id": updated["sale_id"],
+        "created_at": updated["created_at"],
+        "timestamp_metadata": updated["timestamp_metadata"],
     }

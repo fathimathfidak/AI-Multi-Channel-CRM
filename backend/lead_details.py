@@ -35,6 +35,12 @@ from backend.database import (
     users_table,
 )
 from backend.follow_up_reminders import REMINDER_TITLE, REMINDER_TYPE
+from backend.lead_scoring.v1.service import (
+    latest_score,
+    log_refresh_failure,
+    refresh_lead_safely,
+    score_lead,
+)
 
 
 router = APIRouter(tags=["lead-details"])
@@ -207,6 +213,47 @@ def _lead_detail(connection: Any, lead_id: int) -> dict[str, Any] | None:
     return result
 
 
+def _current_lead_score(connection: Any, lead_id: int) -> dict[str, Any]:
+    try:
+        with connection.begin_nested():
+            score = latest_score(connection, lead_id)
+            queued_at = connection.execute(
+                text(
+                    """
+                    SELECT queued_at
+                    FROM public.lead_scoring_refresh_queue
+                    WHERE lead_id = :lead_id
+                    FOR UPDATE
+                    """
+                ),
+                {"lead_id": lead_id},
+            ).scalar_one_or_none()
+            if queued_at is not None or score is None:
+                score_lead(connection, lead_id)
+                if queued_at is not None:
+                    connection.execute(
+                        text(
+                            """
+                            DELETE FROM public.lead_scoring_refresh_queue
+                            WHERE lead_id = :lead_id
+                              AND queued_at = :queued_at
+                            """
+                        ),
+                        {"lead_id": lead_id, "queued_at": queued_at},
+                    )
+                score = latest_score(connection, lead_id)
+            return score or {
+                "ai_lead_score": None,
+                "ai_lead_classification": None,
+            }
+    except Exception as error:
+        log_refresh_failure(error, lead_id=lead_id)
+        return {
+            "ai_lead_score": None,
+            "ai_lead_classification": None,
+        }
+
+
 def _require_salesperson_ownership(
     connection: Any, lead_id: int, salesperson_id: int
 ) -> None:
@@ -368,6 +415,7 @@ def admin_lead_details(
         lead = _lead_detail(connection, lead_id)
         if lead is None:
             raise HTTPException(404, "Lead not found")
+        lead.update(_current_lead_score(connection, lead_id))
         _ensure_intro_followup(connection, lead_id, int(user["user_id"]))
         followups = _followups(connection, lead_id)
     return {"lead": lead, "followups": followups}
@@ -465,6 +513,8 @@ def update_admin_lead_details(
         )
         if result.rowcount != 1:
             raise HTTPException(404, "Lead not found")
+    if "market_source_id" in values:
+        refresh_lead_safely(lead_id)
     return {"lead_id": lead_id}
 
 
@@ -478,6 +528,7 @@ def salesperson_lead_details(
         lead = _lead_detail(connection, lead_id)
         if lead is None:
             raise HTTPException(404, "Lead not found")
+        lead.update(_current_lead_score(connection, lead_id))
         lead.pop("assigned_to_salesperson_id", None)
         lead.pop("assigned_to_name", None)
         _ensure_intro_followup(
@@ -505,6 +556,8 @@ def update_salesperson_lead_details(
         )
         if result.rowcount != 1:
             raise HTTPException(404, "Lead not found")
+    if "market_source_id" in values:
+        refresh_lead_safely(lead_id)
     return {"lead_id": lead_id}
 
 
@@ -560,7 +613,9 @@ def _create_followup(
         ).mappings().one()
         response = dict(row)
         response["scheduled_at"] = response["f_next_datetime"] or response["f_datetime"]
-        return _followup_response(connection, response)
+        response = _followup_response(connection, response)
+    refresh_lead_safely(lead_id)
+    return response
 
 
 @router.post("/admin/leads/{lead_id}/follow-ups", status_code=201)
@@ -668,7 +723,9 @@ def _update_followup(
         ).mappings().one()
         response = dict(row)
         response["scheduled_at"] = response["f_next_datetime"] or response["f_datetime"]
-        return _followup_response(connection, response)
+        response = _followup_response(connection, response)
+    refresh_lead_safely(lead_id)
+    return response
 
 
 @router.patch("/admin/leads/{lead_id}/follow-ups/{follow_id}")

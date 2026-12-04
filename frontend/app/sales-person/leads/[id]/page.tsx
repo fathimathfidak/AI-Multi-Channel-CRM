@@ -25,6 +25,8 @@ type Lead = {
   updated_at?: string | null;
   market_source_id?: number | null;
   priority_id?: number | null;
+  ai_lead_score?: number | null;
+  ai_lead_classification?: string | null;
   timestamp_metadata?: TimestampMetadata;
 };
 type FollowUp = { follow_id: number; title: string; status: string; scheduled_at: string; points_to_discuss: string; summary_of_discussion: string; completed: boolean; timestamp_metadata?: TimestampMetadata };
@@ -296,6 +298,8 @@ export default function SalesLeadDetails() {
         ["Name", lead.name], ["Company", lead.company], ["Email", lead.email], ["Phone", lead.phone], ["Source", lead.source],
         ["Location", lead.location], ["Priority", lead.priority], ["Created At", lead.created_at ? formatDate(String(lead.created_at), isStandardizedTimestamp(lead.timestamp_metadata, "created_at")) : null],
         ["Updated At", lead.updated_at ? formatDate(String(lead.updated_at), isStandardizedTimestamp(lead.timestamp_metadata, "updated_at")) : null],
+        ["AI Lead Score", lead.ai_lead_score == null ? null : `${lead.ai_lead_score}/100`],
+        ["Classification", lead.ai_lead_classification],
       ].map(([label, value]) => <div className="lead-summary-field" key={String(label)}><span>{label}</span><strong>{value ? String(value) : "-"}</strong></div>)}</section>}
       {tab === "follow-ups" && <section className="lead-followups">
         <div className="lead-section-heading"><h2>Follow-ups</h2><button type="button" className="submit-button" onClick={() => setAddOpen(true)}>Add Follow-up</button></div>

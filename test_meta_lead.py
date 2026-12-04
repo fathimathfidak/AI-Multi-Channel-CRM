@@ -621,10 +621,7 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
 
     events = _webhook_lead_events(payload)
-    from backend.facebook_webhook import handle_facebook_feed_comments
-    comment_count = handle_facebook_feed_comments(payload, background_tasks)
-
-    if not events and not comment_count:
+    if not events:
         return {"received": True, "processed": 0}
 
     processed = 0

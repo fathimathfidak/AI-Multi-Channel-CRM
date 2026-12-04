@@ -103,6 +103,16 @@ class FBIntegrationConnection:
         if "FROM public.social_accounts" in sql:
             if "social_account_id = :id" in sql or "WHERE social_account_id = :id" in sql:
                 acc = self.accounts.get(values.get("id"))
+                if "connected_by = :admin_id" in sql:
+                    return Result(
+                        row=acc
+                        if acc
+                        and acc["platform"] == "Facebook"
+                        and acc["status"] == 1
+                        and acc["connected_by"] == values["admin_id"]
+                        and acc.get("access_token_encrypted")
+                        else None
+                    )
                 return Result(row=acc if acc and acc["platform"] == "Facebook" and acc["status"] == 1 else None)
             if "external_account_id = :page_id" in sql:
                 for acc in self.accounts.values():
@@ -211,6 +221,10 @@ def test_admin_auth_required_for_facebook_status_and_connect():
 
     connect_response = client.get("/admin/settings/integrations/facebook/connect")
     assert connect_response.status_code == 401
+    subscribe_response = client.post(
+        "/admin/settings/integrations/facebook/1/subscribe-feed"
+    )
+    assert subscribe_response.status_code == 401
 
 
 def test_facebook_oauth_start_returns_login_url_with_config_id(monkeypatch):
@@ -232,6 +246,107 @@ def test_facebook_oauth_start_returns_login_url_with_config_id(monkeypatch):
     assert params["response_type"] == ["code"]
     assert len(params["state"][0]) > 20
     assert len(engine.connection.states) == 1
+
+
+def test_subscribe_feed_uses_selected_owned_page_and_confirms_meta(monkeypatch):
+    engine = configure_facebook(monkeypatch)
+    encrypted = token_encryption.encrypt_facebook_token("page-token-for-test")
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "page-123",
+        "username": "Page One",
+        "account_type": "Page",
+        "access_token_encrypted": encrypted,
+        "status": 1,
+        "connected_by": ADMIN["user_id"],
+    }
+    requests_made = []
+
+    def mock_post(url, data=None, timeout=None):
+        requests_made.append({"url": url, "data": data, "timeout": timeout})
+        return MockResponse({"success": True})
+
+    monkeypatch.setattr(fb_integration.requests, "post", mock_post)
+    response = TestClient(main.app).post(
+        "/admin/settings/integrations/facebook/1/subscribe-feed"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "subscribed": True,
+        "social_account_id": 1,
+        "page_id": "page-123",
+        "subscribed_fields": ["feed"],
+    }
+    assert len(requests_made) == 1
+    assert requests_made[0]["url"] == (
+        "https://graph.facebook.com/v25.0/page-123/subscribed_apps"
+    )
+    assert requests_made[0]["data"] == {
+        "subscribed_fields": "feed",
+        "access_token": "page-token-for-test",
+    }
+    assert "page-token-for-test" not in response.text
+
+
+def test_subscribe_feed_rejects_another_admins_page_without_meta_call(
+    monkeypatch,
+):
+    engine = configure_facebook(monkeypatch)
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "page-foreign",
+        "username": "Other Admin Page",
+        "account_type": "Page",
+        "access_token_encrypted": token_encryption.encrypt_facebook_token(
+            "foreign-page-token"
+        ),
+        "status": 1,
+        "connected_by": 999,
+    }
+    requests_made = []
+    monkeypatch.setattr(
+        fb_integration.requests,
+        "post",
+        lambda *_args, **_kwargs: requests_made.append(True),
+    )
+
+    response = TestClient(main.app).post(
+        "/admin/settings/integrations/facebook/1/subscribe-feed"
+    )
+
+    assert response.status_code == 404
+    assert requests_made == []
+
+
+def test_subscribe_feed_requires_meta_confirmation(monkeypatch):
+    engine = configure_facebook(monkeypatch)
+    engine.connection.accounts[1] = {
+        "social_account_id": 1,
+        "platform": "Facebook",
+        "external_account_id": "page-123",
+        "username": "Page One",
+        "account_type": "Page",
+        "access_token_encrypted": token_encryption.encrypt_facebook_token(
+            "page-token-for-test"
+        ),
+        "status": 1,
+        "connected_by": ADMIN["user_id"],
+    }
+    monkeypatch.setattr(
+        fb_integration.requests,
+        "post",
+        lambda *_args, **_kwargs: MockResponse({"success": False}),
+    )
+
+    response = TestClient(main.app).post(
+        "/admin/settings/integrations/facebook/1/subscribe-feed"
+    )
+
+    assert response.status_code == 502
+    assert "page-token-for-test" not in response.text
 
 
 def test_invalid_and_expired_facebook_oauth_state_rejected(monkeypatch):

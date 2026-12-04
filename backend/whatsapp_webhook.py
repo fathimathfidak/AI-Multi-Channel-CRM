@@ -26,6 +26,7 @@ from backend.config import (
 )
 from backend.date_time import opt_in_utc_timestamp_metadata_cursor
 from backend.lead_assignment import assign_lead_and_notify
+from backend.lead_scoring.v1.service import refresh_pending_scores_safely
 from backend.lead_phone_identity import (
     lock_canonical_phone,
 )
@@ -1377,6 +1378,9 @@ async def receive_whatsapp_webhook(request: Request) -> dict[str, Any]:
             status_code=500,
             detail="Unable to process WhatsApp message",
         ) from error
+
+    if stored:
+        refresh_pending_scores_safely()
 
     for claim in reply_claims:
         await _send_common_reply(claim)

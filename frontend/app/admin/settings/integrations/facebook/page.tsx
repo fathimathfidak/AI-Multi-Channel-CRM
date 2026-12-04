@@ -68,6 +68,22 @@ export default function FacebookIntegrationPage() {
     }
   }
 
+  async function subscribeFacebookFeed(account: FacebookAccount) {
+    setBusy(true);
+    setError("");
+    try {
+      await requestJson(
+        `/admin/settings/integrations/facebook/${account.social_account_id}/subscribe-feed`,
+        { method: "POST" },
+      );
+      setNotice(`Feed events subscribed for "${account.username}".`);
+    } catch (subscriptionError) {
+      setError(subscriptionError instanceof Error ? subscriptionError.message : "Unable to subscribe Facebook Page feed events.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function disconnectFacebook(account: FacebookAccount) {
     if (!window.confirm(`Disconnect Facebook Page "${account.username}"?`)) return;
     setBusy(true);
@@ -132,6 +148,14 @@ export default function FacebookIntegrationPage() {
                   </span>
                   <span className={styles.connectedBadge}>Active</span>
                 </div>
+                <button
+                  className="table-action"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => subscribeFacebookFeed(account)}
+                >
+                  Subscribe feed events
+                </button>
                 <button
                   className="table-action"
                   type="button"

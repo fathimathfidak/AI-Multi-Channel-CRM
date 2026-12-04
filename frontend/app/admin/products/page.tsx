@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import styles from "./page.module.css";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
@@ -34,6 +34,13 @@ type FacebookAccount = {
   status: number;
 };
 
+type SocialMediaPost = {
+  product_id: number;
+  platform: string;
+  external_post_id: string;
+  status: number;
+};
+
 export default function AdminProducts() {
   const [products, setProducts] = useState<Product[] | null>(null);
   const [categories, setCategories] = useState<ProductCategory[]>([]);
@@ -50,6 +57,8 @@ export default function AdminProducts() {
   const [notice, setNotice] = useState("");
   const [publishingId, setPublishingId] = useState<number | null>(null);
   const [publishingInstagramId, setPublishingInstagramId] = useState<number | null>(null);
+  const [publishedMapping, setPublishedMapping] = useState<SocialMediaPost | null>(null);
+  const publishingFacebookRef = useRef(false);
 
   async function loadFacebookAccounts() {
     setIsLoadingFacebookAccounts(true);
@@ -105,20 +114,52 @@ export default function AdminProducts() {
     }
   }
 
-  async function publishToFacebook(productId: number) {
-    if (publishingId) return;
+  async function refreshSocialMediaPosts(): Promise<SocialMediaPost[]> {
+    const response = await fetch(`${apiUrl}/admin/social-media-posts`, {
+      headers: {
+        Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
+      },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.detail || "Social Media Posts could not be refreshed.");
+    }
+    if (!Array.isArray(data.social_media_posts)) {
+      throw new Error("Social Media Posts response was invalid.");
+    }
+    return data.social_media_posts as SocialMediaPost[];
+  }
+
+  async function publishToFacebook(product: Product) {
+    if (publishingFacebookRef.current) return;
     setError("");
     setNotice("");
+    setPublishedMapping(null);
 
-    if (facebookAccounts.length > 0 && !selectedFacebookAccountId) {
+    const selectedPage = facebookAccounts.find(
+      (account) => account.social_account_id === selectedFacebookAccountId,
+    );
+    if (!selectedPage) {
       setError("Please select a target Facebook Page from the dropdown before publishing.");
       return;
     }
 
-    setPublishingId(productId);
+    if (product.status !== 1 || !product.image_path) {
+      setError("Only active products with an image can be published to Facebook.");
+      return;
+    }
+
+    if (!window.confirm(
+      `Publish "${product.product_name}" to Facebook Page "${selectedPage.username}"? This will create a public post.`,
+    )) {
+      return;
+    }
+
+    publishingFacebookRef.current = true;
+    setPublishingId(product.product_id);
     try {
       const response = await fetch(
-        `${apiUrl}/admin/products/${productId}/publish/facebook`,
+        `${apiUrl}/admin/products/${product.product_id}/publish/facebook`,
         {
           method: "POST",
           headers: {
@@ -126,7 +167,7 @@ export default function AdminProducts() {
             Authorization: `Bearer ${sessionStorage.getItem("access_token")}`,
           },
           body: JSON.stringify({
-            social_account_id: selectedFacebookAccountId,
+            social_account_id: selectedPage.social_account_id,
           }),
         },
       );
@@ -134,14 +175,28 @@ export default function AdminProducts() {
       if (!response.ok) {
         throw new Error(data.detail || "Unable to publish vehicle to Facebook.");
       }
-      const pageName = facebookAccounts.find(
-        (a) => a.social_account_id === selectedFacebookAccountId,
-      )?.username;
-      setNotice(
-        pageName
-          ? `Vehicle advertisement published to Facebook Page "${pageName}" successfully.`
-          : "Vehicle advertisement published to Facebook successfully.",
-      );
+      setNotice(`"${product.product_name}" was published to Facebook Page "${selectedPage.username}".`);
+
+      try {
+        const posts = await refreshSocialMediaPosts();
+        const mapping = posts.find(
+          (post) =>
+            post.product_id === product.product_id
+            && post.platform === "Facebook"
+            && post.status === 1
+            && post.external_post_id === data.external_post_id,
+        );
+        if (!mapping) {
+          setError("The post was published, but its ACTIVE Social Media Posts mapping could not be confirmed.");
+          return;
+        }
+        setPublishedMapping(mapping);
+      } catch (refreshError) {
+        const message = refreshError instanceof Error
+          ? refreshError.message
+          : "Social Media Posts could not be refreshed.";
+        setError(`The post was published, but ${message}`);
+      }
     } catch (publishError) {
       setError(
         publishError instanceof Error
@@ -150,6 +205,7 @@ export default function AdminProducts() {
       );
     } finally {
       setPublishingId(null);
+      publishingFacebookRef.current = false;
     }
   }
 
@@ -400,6 +456,9 @@ export default function AdminProducts() {
           {notice && (
             <p className="success-message" role="status">
               {notice}
+              {publishedMapping && (
+                <> Active Social Media Post mapping refreshed (Post ID: {publishedMapping.external_post_id}).</>
+              )}
             </p>
           )}
 
@@ -413,7 +472,7 @@ export default function AdminProducts() {
                 className={styles.selectorDropdown}
                 value={selectedFacebookAccountId !== null ? String(selectedFacebookAccountId) : ""}
                 onChange={(e) => handleFacebookAccountChange(e.target.value)}
-                disabled={isLoadingFacebookAccounts || facebookAccounts.length === 0}
+                disabled={isLoadingFacebookAccounts || facebookAccounts.length === 0 || publishingId !== null}
               >
                 {facebookAccounts.length === 0 ? (
                   <option value="">No connected Facebook Pages (visit Settings &gt; Integrations)</option>
@@ -536,38 +595,54 @@ export default function AdminProducts() {
 
                       <td className={styles.actionsCell}>
                         <div className={styles.actions}>
-                          <button
-                            type="button"
-                            className={styles.iconButton}
-                            disabled={isLoadingProduct}
-                            onClick={() =>
-                              editProduct(product.product_id)
-                            }
-                            aria-label={`Edit ${product.product_name}`}
-                            title="Edit product"
-                          >
-                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M12 20h9" />
-                              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
-                            </svg>
-                          </button>
+                          {product.status === 1 && product.image_path && (
+                            <button
+                              className={styles.publishButton}
+                              type="button"
+                              disabled={
+                                publishingId !== null
+                                || isLoadingFacebookAccounts
+                                || selectedFacebookAccountId === null
+                              }
+                              onClick={() => publishToFacebook(product)}
+                            >
+                              {publishingId === product.product_id ? "Publishing..." : "Publish to Facebook"}
+                            </button>
+                          )}
+                          <div className={styles.rowActions}>
+                            <button
+                              type="button"
+                              className={styles.iconButton}
+                              disabled={isLoadingProduct}
+                              onClick={() =>
+                                editProduct(product.product_id)
+                              }
+                              aria-label={`Edit ${product.product_name}`}
+                              title="Edit product"
+                            >
+                              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M12 20h9" />
+                                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
+                              </svg>
+                            </button>
 
-                          <button
-                            type="button"
-                            className={styles.iconButton}
-                            onClick={() =>
-                              deleteProduct(product.product_id)
-                            }
-                            aria-label={`Delete ${product.product_name}`}
-                            title="Delete product"
-                          >
-                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M3 6h18" />
-                              <path d="M8 6V4h8v2" />
-                              <path d="m19 6-1 14H6L5 6" />
-                              <path d="M10 11v5M14 11v5" />
-                            </svg>
-                          </button>
+                            <button
+                              type="button"
+                              className={styles.iconButton}
+                              onClick={() =>
+                                deleteProduct(product.product_id)
+                              }
+                              aria-label={`Delete ${product.product_name}`}
+                              title="Delete product"
+                            >
+                              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M3 6h18" />
+                                <path d="M8 6V4h8v2" />
+                                <path d="m19 6-1 14H6L5 6" />
+                                <path d="M10 11v5M14 11v5" />
+                              </svg>
+                            </button>
+                          </div>
                         </div>
                       </td>
                     </tr>

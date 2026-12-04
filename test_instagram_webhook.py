@@ -42,13 +42,24 @@ class Result:
 
 
 class WebhookConnection:
+    allowed_comment_statuses = {
+        "processing",
+        "replied",
+        "failed",
+        "skipped",
+        "unknown",
+    }
+
     def __init__(self):
         self.processed = {}
         self.statements = []
         self.posts = {
             "med-1": {
                 "product_name": "Toyota Fortuner",
+                "product_description": "Four-door SUV",
                 "selling_price": "45000",
+                "discount_percentage": "10",
+                "tax_percentage": "5",
             }
         }
         self.accounts = {
@@ -75,12 +86,18 @@ class WebhookConnection:
 
         if "INSERT INTO public.instagram_processed_comments" in sql:
             comment_id = values["comment_id"]
-            if "'self'" in sql:
-                status = "self"
-            elif "'processing'" in sql:
-                status = "processing"
-            else:
-                status = values.get("status", "processing")
+            status = next(
+                (
+                    candidate
+                    for candidate in self.allowed_comment_statuses
+                    if f"'{candidate}'" in sql
+                ),
+                values.get("status", "processing"),
+            )
+            if status not in self.allowed_comment_statuses:
+                raise AssertionError(
+                    f"Status violates the Instagram database constraint: {status}"
+                )
             if "DO NOTHING" in sql and comment_id in self.processed:
                 return Result(rowcount=0, scalar=None)
             self.processed[comment_id] = status
@@ -88,20 +105,24 @@ class WebhookConnection:
 
         if "UPDATE public.instagram_processed_comments" in sql:
             comment_id = values["comment_id"]
-            if "'self'" in sql:
-                status = "self"
-            elif "'sent'" in sql:
-                status = "sent"
-            elif "'failed'" in sql:
-                status = "failed"
-            elif "'skipped'" in sql:
-                status = "skipped"
-            else:
-                status = values.get("status", "processed")
+            status = values.get("status")
+            if status is None:
+                status = next(
+                    (
+                        candidate
+                        for candidate in self.allowed_comment_statuses
+                        if f"'{candidate}'" in sql
+                    ),
+                    None,
+                )
+            if status not in self.allowed_comment_statuses:
+                raise AssertionError(
+                    f"Status violates the Instagram database constraint: {status}"
+                )
             self.processed[comment_id] = status
             return Result(rowcount=1)
 
-        if "SELECT p.product_name, p.selling_price" in sql:
+        if "FROM public.social_media_posts AS s" in sql:
             media_id = values["media_id"]
             product = self.posts.get(media_id)
             return Result(row=product)
@@ -125,7 +146,16 @@ class WebhookEngine:
         return self.connection
 
 
-def _webhook_payload(comment_id, text, from_id, from_username, media_id="med-1", account_id="acc-1"):
+def _webhook_payload(
+    comment_id,
+    text,
+    from_id,
+    from_username,
+    media_id="med-1",
+    account_id="acc-1",
+    parent_id=None,
+    timestamp=None,
+):
     return {
         "object": "instagram",
         "entry": [
@@ -139,6 +169,8 @@ def _webhook_payload(comment_id, text, from_id, from_username, media_id="med-1",
                             "text": text,
                             "media": {"id": media_id},
                             "from": {"id": from_id, "username": from_username},
+                            "parent_id": parent_id,
+                            "timestamp": timestamp,
                         },
                     }
                 ],
@@ -162,7 +194,7 @@ def _mock_response(payload, ok=True, status_code=200):
 def _signed_post(client, payload):
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     digest = hmac.new(
-        TEST_META_APP_SECRET.encode("utf-8"),
+        TEST_INSTAGRAM_APP_SECRET.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
@@ -194,7 +226,9 @@ def test_customer_comment_generates_and_sends_single_reply(monkeypatch):
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda product, price, message: f"The price of {product} is {price}",
+        lambda product, price, message, **_kwargs: (
+            f"The price of {product} is {price}"
+        ),
     )
 
     def mock_post(url, data=None, timeout=None):
@@ -217,9 +251,50 @@ def test_customer_comment_generates_and_sends_single_reply(monkeypatch):
     assert result.json() == {"received": True, "comment_events": 1}
     assert len(requests_sent) == 1
     assert "comm-1/replies" in requests_sent[0]["url"]
-    assert requests_sent[0]["data"]["message"] == "The price of Toyota Fortuner is 45000"
+    assert requests_sent[0]["data"]["message"] == (
+        "@prospective_buyer The price of Toyota Fortuner is 45000"
+    )
     assert engine.connection.processed["comm-1"] == "replied"
-    assert engine.connection.processed["rep-101"] == "self"
+    assert engine.connection.processed["rep-101"] == "skipped"
+
+
+def test_discount_question_uses_verified_database_percentage(monkeypatch):
+    engine = WebhookEngine()
+    requests_sent = []
+
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda url, data=None, timeout=None: (
+            requests_sent.append({"url": url, "data": data})
+            or _mock_response({"id": "rep-discount"})
+        ),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="discount-comment",
+        text="What percentage discount are you offering?",
+        from_id="buyer-123",
+        from_username="prospective_buyer",
+    )
+
+    response = _signed_post(client, payload)
+
+    product_query = next(
+        statement
+        for statement in engine.connection.statements
+        if "FROM public.social_media_posts AS s" in statement
+    )
+    assert response.status_code == 200
+    assert "p.discount_percentage" in product_query
+    assert len(requests_sent) == 1
+    assert requests_sent[0]["data"]["message"] == (
+        "@prospective_buyer The listed discount for Toyota Fortuner is 10%."
+    )
 
 
 def test_duplicate_customer_comment_is_skipped(monkeypatch, caplog):
@@ -232,7 +307,7 @@ def test_duplicate_customer_comment_is_skipped(monkeypatch, caplog):
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda product, price, message: "Reply",
+        lambda product, price, message, **_kwargs: "Reply",
     )
 
     def mock_post(url, data=None, timeout=None):
@@ -272,7 +347,7 @@ def test_webhook_diagnostics_cover_safe_processing_stages(
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda *_args: "private-reply-text",
+        lambda *_args, **_kwargs: "private-reply-text",
     )
     monkeypatch.setattr(
         webhook.requests,
@@ -317,7 +392,7 @@ def test_webhook_diagnostics_cover_safe_processing_stages(
     assert "worker_scheduled=true" in caplog.text
     assert "self_comment_check=false" in caplog.text
     assert "product_match=true" in caplog.text
-    assert "ai_result=success" in caplog.text
+    assert "reply_result=success" in caplog.text
     assert "http_status=200" in caplog.text
     assert "result=success" in caplog.text
     for private_value in (
@@ -471,7 +546,7 @@ def test_self_authored_comment_by_id_is_skipped(monkeypatch, caplog):
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda *args: ai_calls.append(args) or "Reply",
+        lambda *args, **_kwargs: ai_calls.append(args) or "Reply",
     )
     monkeypatch.setattr(
         webhook.requests,
@@ -494,7 +569,7 @@ def test_self_authored_comment_by_id_is_skipped(monkeypatch, caplog):
     assert "Automated reply text" not in caplog.text
     assert len(requests_sent) == 0
     assert len(ai_calls) == 0
-    assert engine.connection.processed["self-comm-1"] == "self"
+    assert engine.connection.processed["self-comm-1"] == "skipped"
 
 
 def test_self_authored_comment_by_username_is_skipped(monkeypatch):
@@ -506,7 +581,7 @@ def test_self_authored_comment_by_username_is_skipped(monkeypatch):
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda *args: ai_calls.append(args) or "Reply",
+        lambda *args, **_kwargs: ai_calls.append(args) or "Reply",
     )
     monkeypatch.setattr(
         webhook.requests,
@@ -581,7 +656,7 @@ def test_webhook_signature_rejects_missing_header_and_logs_reason(
     assert TEST_INSTAGRAM_APP_SECRET not in caplog.text
 
 
-def test_webhook_signature_rejects_invalid_header_and_logs_reason(caplog):
+def test_webhook_signature_rejects_parent_app_signature_and_logs_reason(caplog):
     client = TestClient(main.app)
     body = json.dumps(_webhook_payload(
         "invalid-signature",
@@ -589,6 +664,11 @@ def test_webhook_signature_rejects_invalid_header_and_logs_reason(caplog):
         "buyer-1",
         "buyer",
     )).encode("utf-8")
+    parent_app_signature = hmac.new(
+        TEST_META_APP_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
 
     with caplog.at_level(logging.WARNING, logger=webhook.__name__):
         response = client.post(
@@ -596,7 +676,7 @@ def test_webhook_signature_rejects_invalid_header_and_logs_reason(caplog):
             content=body,
             headers={
                 "Content-Type": "application/json",
-                "X-Hub-Signature-256": "sha256=" + "0" * 64,
+                "X-Hub-Signature-256": f"sha256={parent_app_signature}",
             },
         )
 
@@ -606,13 +686,20 @@ def test_webhook_signature_rejects_invalid_header_and_logs_reason(caplog):
     assert TEST_INSTAGRAM_APP_SECRET not in caplog.text
 
 
-def test_comment_events_accept_only_instagram_comments():
+def test_comment_events_accept_only_comments_webhook_field():
     payload = _webhook_payload(
         "comment-1",
         "Comment",
         "buyer-1",
         "buyer",
     )
+    payload["entry"][0]["changes"].append({
+        "field": "mentions",
+        "value": {
+            "comment_id": "17890000000001",
+            "media_id": "med-mention",
+        },
+    })
     payload["entry"][0]["changes"].append({
         "field": "messages",
         "value": {"text": "not a comment"},
@@ -624,6 +711,218 @@ def test_comment_events_accept_only_instagram_comments():
     assert len(events) == 1
     assert events[0]["comment_id"] == "comment-1"
     assert webhook._comment_events(non_instagram_payload) == []
+
+
+def test_business_mention_comment_uses_mentions_edge_and_dedupes(
+    monkeypatch,
+    caplog,
+):
+    engine = WebhookEngine()
+    gets = []
+    posts = []
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+
+    def unexpected_get(url, params=None, timeout=None):
+        gets.append({"url": url, "params": params})
+        raise AssertionError("Comment notification already includes details")
+
+    def mock_post(url, data=None, timeout=None):
+        posts.append({"url": url, "data": data})
+        return _mock_response({"id": "17890000000002"})
+
+    monkeypatch.setattr(webhook.requests, "get", unexpected_get)
+    monkeypatch.setattr(webhook.requests, "post", mock_post)
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="17890000000001",
+        text="@official_dealer What percentage discount are you offering?",
+        from_id="buyer-1",
+        from_username="prospective_buyer",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=webhook.__name__):
+        first = _signed_post(client, payload)
+        duplicate = _signed_post(client, payload)
+
+    assert first.status_code == duplicate.status_code == 200
+    assert first.json() == {"received": True, "comment_events": 1}
+    assert gets == []
+    assert len(posts) == 1
+    assert posts[0]["url"] == (
+        "https://graph.instagram.com/v25.0/acc-1/mentions"
+    )
+    assert posts[0]["data"]["comment_id"] == "17890000000001"
+    assert posts[0]["data"]["media_id"] == "med-1"
+    assert posts[0]["data"]["message"] == (
+        "@prospective_buyer The listed discount for Toyota Fortuner is 10%."
+    )
+    assert "@official_dealer" not in posts[0]["data"]["message"]
+    assert engine.connection.processed["17890000000001"] == "replied"
+    assert "claim_result=duplicate" in caplog.text
+
+
+def test_follow_up_reply_uses_parent_context_and_top_level_target(
+    monkeypatch,
+):
+    engine = WebhookEngine()
+    gets = []
+    posts = []
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+
+    def mock_get(url, params=None, timeout=None):
+        gets.append({"url": url, "params": params})
+        if url.endswith("/17890000000010/replies"):
+            return _mock_response({
+                "data": [
+                    {
+                        "id": "17890000000011",
+                        "text": "What percentage discount are you offering?",
+                        "from": {
+                            "id": "buyer-1",
+                            "username": "prospective_buyer",
+                        },
+                        "timestamp": "2026-01-01T00:00:01+00:00",
+                    },
+                    {
+                        "id": "17890000000012",
+                        "text": "The listed discount is 10%.",
+                        "from": {
+                            "id": "acc-1",
+                            "username": "official_dealer",
+                        },
+                        "timestamp": "2026-01-01T00:00:02+00:00",
+                    },
+                    {
+                        "id": "17890000000013",
+                        "text": "And what about that?",
+                        "from": {
+                            "id": "buyer-1",
+                            "username": "prospective_buyer",
+                        },
+                        "timestamp": "2026-01-01T00:00:03+00:00",
+                    },
+                    {
+                        "id": "17890000000015",
+                        "text": "What is the price?",
+                        "from": {
+                            "id": "buyer-1",
+                            "username": "prospective_buyer",
+                        },
+                        "timestamp": "2026-01-01T00:00:04+00:00",
+                    },
+                ]
+            })
+        return _mock_response({
+            "id": "17890000000010",
+            "text": "Listing discussion",
+            "from": {
+                "id": "acc-1",
+                "username": "official_dealer",
+            },
+            "parent_id": None,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+        })
+
+    def mock_post(url, data=None, timeout=None):
+        posts.append({"url": url, "data": data})
+        return _mock_response({"id": "17890000000014"})
+
+    monkeypatch.setattr(webhook.requests, "get", mock_get)
+    monkeypatch.setattr(webhook.requests, "post", mock_post)
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="17890000000013",
+        text="And what about that?",
+        from_id="buyer-1",
+        from_username=None,
+        parent_id="17890000000010",
+        timestamp="2026-01-01T00:00:03+00:00",
+    )
+
+    response = _signed_post(client, payload)
+
+    assert response.status_code == 200
+    assert len(gets) == 2
+    assert gets[0]["url"].endswith("/17890000000010")
+    assert gets[1]["url"].endswith("/17890000000010/replies")
+    assert len(posts) == 1
+    assert posts[0]["url"].endswith("/17890000000010/replies")
+    assert posts[0]["data"]["message"] == (
+        "@prospective_buyer The listed discount for Toyota Fortuner is 10%."
+    )
+
+
+def test_follow_up_is_not_sent_without_resolvable_top_level_comment(
+    monkeypatch,
+):
+    engine = WebhookEngine()
+    posts = []
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+
+    def fail_parent_lookup(*_args, **_kwargs):
+        raise webhook.requests.RequestException("synthetic Meta read failure")
+
+    monkeypatch.setattr(webhook.requests, "get", fail_parent_lookup)
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *args, **kwargs: posts.append(args[0]),
+    )
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="17890000000031",
+        text="And what about that?",
+        from_id="buyer-1",
+        from_username="prospective_buyer",
+        parent_id="17890000000030",
+        timestamp="2026-01-01T00:00:03+00:00",
+    )
+
+    response = _signed_post(client, payload)
+
+    assert response.status_code == 200
+    assert posts == []
+    assert engine.connection.processed["17890000000031"] == "failed"
+
+
+def test_missing_customer_username_does_not_use_business_username(
+    monkeypatch,
+):
+    engine = WebhookEngine()
+    posts = []
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda url, data=None, timeout=None: (
+            posts.append({"url": url, "data": data})
+            or _mock_response({"id": "reply-without-username"})
+        ),
+    )
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="comment-without-username",
+        text="What percentage discount?",
+        from_id="buyer-1",
+        from_username=None,
+    )
+
+    response = _signed_post(client, payload)
+
+    assert response.status_code == 200
+    assert len(posts) == 1
+    assert posts[0]["data"]["message"] == (
+        "The listed discount for Toyota Fortuner is 10%."
+    )
+    assert "@official_dealer" not in posts[0]["data"]["message"]
 
 
 def test_webhook_diagnostic_shape_sanitizes_unrecognized_labels():
@@ -649,7 +948,7 @@ def test_ai_failure_records_failed_status(monkeypatch):
     monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
     monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
 
-    def raise_ai_error(*_args):
+    def raise_ai_error(*_args, **_kwargs):
         raise RuntimeError("Ollama connection timed out")
 
     monkeypatch.setattr(webhook, "generate_product_reply", raise_ai_error)
@@ -684,7 +983,7 @@ def test_meta_reply_failure_records_failed_status(monkeypatch):
     monkeypatch.setattr(
         webhook,
         "generate_product_reply",
-        lambda *args: "Vehicle price is 45000",
+        lambda *args, **_kwargs: "Vehicle price is 45000",
     )
 
     def raise_meta_error(*_args, **_kwargs):
@@ -705,6 +1004,42 @@ def test_meta_reply_failure_records_failed_status(monkeypatch):
     assert result.status_code == 200
     assert result.json() == {"received": True, "comment_events": 1}
     assert engine.connection.processed["fail-comm-2"] == "unknown"
+
+
+def test_unconfirmed_reply_response_stays_unknown_and_is_not_retried(
+    monkeypatch,
+):
+    engine = WebhookEngine()
+    requests_sent = []
+    monkeypatch.setattr(webhook, "engine", engine)
+    monkeypatch.setattr(webhook, "_valid_token", lambda _account: "safe-token")
+    monkeypatch.setattr(webhook, "meta_graph_api_version", lambda: "v25.0")
+    monkeypatch.setattr(
+        webhook,
+        "generate_product_reply",
+        lambda *_args, **_kwargs: "A customer-facing reply",
+    )
+    monkeypatch.setattr(
+        webhook.requests,
+        "post",
+        lambda *args, **kwargs: requests_sent.append(args[0])
+        or _mock_response({}),
+    )
+
+    client = TestClient(main.app)
+    payload = _webhook_payload(
+        comment_id="unconfirmed-reply",
+        text="Price?",
+        from_id="buyer-3",
+        from_username="buyer_three",
+    )
+
+    first = _signed_post(client, payload)
+    duplicate = _signed_post(client, payload)
+
+    assert first.status_code == duplicate.status_code == 200
+    assert len(requests_sent) == 1
+    assert engine.connection.processed["unconfirmed-reply"] == "unknown"
 
 
 def test_migration_create_instagram_processed_comments(monkeypatch):
@@ -739,3 +1074,25 @@ def test_migration_create_instagram_processed_comments(monkeypatch):
     drop_table = next(call for call in calls if call[0] == "drop_table")
     assert drop_table[1][0] == "instagram_processed_comments"
     assert drop_table[2]["schema"] == "public"
+
+
+def test_current_instagram_comment_status_constraint_excludes_self(
+    monkeypatch,
+):
+    migration = import_module(
+        "backend.alembic.versions.20261026_15_create_instagram_processed_comments"
+    )
+    statements = []
+
+    class Operations:
+        def execute(self, statement):
+            statements.append(" ".join(str(statement).lower().split()))
+
+    monkeypatch.setattr(migration, "op", Operations())
+    migration.upgrade()
+
+    sql = " ".join(statements)
+    assert (
+        "'processing', 'replied', 'failed', 'skipped', 'unknown'"
+    ) in sql
+    assert "'self'" not in sql

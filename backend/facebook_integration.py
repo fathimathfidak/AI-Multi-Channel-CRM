@@ -283,6 +283,78 @@ def facebook_connection_status(
     }
 
 
+@admin_router.post("/{social_account_id}/subscribe-feed")
+def subscribe_facebook_feed(
+    social_account_id: int,
+    user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    with engine.connect() as connection:
+        page = connection.execute(
+            text(
+                "SELECT social_account_id, external_account_id, "
+                "access_token_encrypted "
+                "FROM public.social_accounts "
+                "WHERE social_account_id = :id AND connected_by = :admin_id "
+                "AND platform = 'Facebook' AND status = 1 "
+                "AND access_token_encrypted IS NOT NULL"
+            ),
+            {"id": social_account_id, "admin_id": user["user_id"]},
+        ).mappings().first()
+    if page is None:
+        raise HTTPException(status_code=404, detail="Facebook Page not found")
+
+    try:
+        token = decrypt_facebook_token(page["access_token_encrypted"])
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="Facebook Page connection needs to be reauthorized",
+        ) from error
+
+    try:
+        version = meta_graph_api_version().removeprefix("v")
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Facebook Graph API version is misconfigured",
+        ) from error
+
+    try:
+        response = requests.post(
+            f"https://graph.facebook.com/v{version}/"
+            f"{page['external_account_id']}/subscribed_apps",
+            data={"subscribed_fields": "feed", "access_token": token},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        result = _json_response(response)
+    except requests.RequestException as error:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to contact Meta to subscribe the Facebook Page",
+        ) from error
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=502,
+            detail="Meta rejected the Facebook Page feed subscription",
+        ) from error
+
+    success = result.get("success")
+    if success is not True and not (
+        isinstance(success, str) and success.casefold() == "true"
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Meta did not confirm the Facebook Page feed subscription",
+        )
+
+    return {
+        "subscribed": True,
+        "social_account_id": page["social_account_id"],
+        "page_id": page["external_account_id"],
+        "subscribed_fields": ["feed"],
+    }
+
+
 @admin_router.get("/connect")
 def start_facebook_connection(
     user: dict[str, Any] = Depends(admin_user),

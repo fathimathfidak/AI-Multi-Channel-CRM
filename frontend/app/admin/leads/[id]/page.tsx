@@ -28,6 +28,8 @@ type Lead = {
   market_source_id?: number | null;
   priority_id?: number | null;
   assigned_to_salesperson_id?: number | null;
+  ai_lead_score?: number | null;
+  ai_lead_classification?: string | null;
   timestamp_metadata?: TimestampMetadata;
 };
 type FollowUp = {
@@ -398,6 +400,8 @@ export default function AdminLeadDetails() {
             ["Assigned To", lead.assigned_to_name],
             ["Created At", lead.created_at ? formatDate(String(lead.created_at), isStandardizedTimestamp(lead.timestamp_metadata, "created_at")) : null],
             ["Updated At", lead.updated_at ? formatDate(String(lead.updated_at), isStandardizedTimestamp(lead.timestamp_metadata, "updated_at")) : null],
+            ["AI Lead Score", lead.ai_lead_score == null ? null : `${lead.ai_lead_score}/100`],
+            ["Classification", lead.ai_lead_classification],
           ].map(([label, value]) => (
             <div className="lead-summary-field" key={String(label)}>
               <span>{label}</span>

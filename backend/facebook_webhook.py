@@ -3,7 +3,10 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -20,6 +23,10 @@ from backend.token_encryption import decrypt_facebook_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/facebook/webhook", tags=["facebook-webhook"])
+REQUEST_TIMEOUT_SECONDS = 20
+MAX_REPLY_ATTEMPTS = 2
+MAX_RETRY_AFTER_SECONDS = 30
+FACEBOOK_SIGNATURE_PATTERN = re.compile(r"sha256=[0-9a-f]{64}")
 
 
 def verify_facebook_signature(
@@ -27,25 +34,20 @@ def verify_facebook_signature(
     signature_header: str | None,
     secret: str | None = None,
 ) -> bool:
-    """Authenticate incoming webhook requests using Meta's X-Hub-Signature-256.
-
-    Returns True if valid.
-    If no app secret is configured (e.g. mock test environment), returns True.
-    If an app secret is configured, the signature header must be present,
-    start with 'sha256=', and match the HMAC-SHA256 of payload_bytes.
-    """
+    """Authenticate incoming webhook requests using Meta's X-Hub-Signature-256."""
     configured_secret = (
         secret
         or os.getenv("FACEBOOK_APP_SECRET")
         or os.getenv("META_APP_SECRET")
     )
     if not configured_secret:
-        return True
-
-    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    if not signature_header or not FACEBOOK_SIGNATURE_PATTERN.fullmatch(
+        signature_header
+    ):
         return False
 
-    expected_hash = signature_header[len("sha256=") :]
+    expected_hash = signature_header.removeprefix("sha256=")
     computed_hash = hmac.new(
         configured_secret.encode("utf-8"),
         payload_bytes,
@@ -55,40 +57,10 @@ def verify_facebook_signature(
     return hmac.compare_digest(computed_hash, expected_hash)
 
 
-def get_allowed_facebook_page_id(db_engine=None) -> str | None:
-    """Return the allowed Facebook Page ID for automated comment replies.
-
-    Automated replies are strictly restricted to Auto Demo Lab.
-    """
-    override = os.getenv("FACEBOOK_ALLOWED_PAGE_ID")
-    if override:
-        return str(override).strip()
-
-    active_engine = db_engine or engine
-    try:
-        with active_engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT external_account_id, username FROM public.social_accounts "
-                    "WHERE platform = 'Facebook' AND status = 1"
-                )
-            ).mappings().all()
-            if rows:
-                for row in rows:
-                    if "auto demo lab" in str(row.get("username") or "").lower():
-                        return str(row["external_account_id"])
-                return "1340789112459315"
-    except Exception:
-        pass
-
-    meta_page_id = os.getenv("META_PAGE_ID")
-    if meta_page_id:
-        return str(meta_page_id).strip()
-
-    return None
-
-
 def _facebook_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    if payload.get("object") != "page":
+        return []
+
     events: list[dict[str, Any]] = []
     entries = payload.get("entry", [])
     if not isinstance(entries, list):
@@ -97,7 +69,9 @@ def _facebook_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        page_id = str(entry.get("id") or "")
+        page_id = str(entry.get("id") or "").strip()
+        if not page_id:
+            continue
         changes = entry.get("changes", [])
         if not isinstance(changes, list):
             continue
@@ -138,93 +112,257 @@ def _facebook_comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return events
 
 
+def _set_processed_comment_status(
+    comment_id: str,
+    status: str,
+    db_engine: Any = None,
+) -> None:
+    active_engine = db_engine or engine
+    with active_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE public.facebook_processed_comments "
+                "SET status = :status WHERE comment_id = :comment_id"
+            ),
+            {"comment_id": comment_id, "status": status},
+        )
+
+
+class FacebookGraphAPIError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        http_status: int | None = None,
+        graph_error_code: int | None = None,
+        graph_error_subcode: int | None = None,
+        graph_error_type: str | None = None,
+    ):
+        super().__init__(message)
+        self.http_status = http_status
+        self.graph_error_code = graph_error_code
+        self.graph_error_subcode = graph_error_subcode
+        self.graph_error_type = graph_error_type
+
+
+class FacebookReplyOutcomeUnknown(FacebookGraphAPIError):
+    """The Graph API may have accepted a reply but did not confirm the result."""
+
+
+def _safe_graph_error_code(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\d{1,10}", value):
+        return int(value)
+    return None
+
+
+def _facebook_graph_error_details(
+    response: requests.Response,
+    payload: Any = None,
+) -> dict[str, int | str | None]:
+    if payload is None:
+        try:
+            payload = response.json()
+        except (AttributeError, ValueError):
+            payload = None
+
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+
+    graph_error_type = error.get("type")
+    if not isinstance(graph_error_type, str) or not re.fullmatch(
+        r"[A-Za-z][A-Za-z0-9_]{0,63}",
+        graph_error_type,
+    ):
+        graph_error_type = None
+
+    http_status = getattr(response, "status_code", None)
+    if not isinstance(http_status, int) or isinstance(http_status, bool):
+        http_status = None
+
+    return {
+        "http_status": http_status,
+        "graph_error_code": _safe_graph_error_code(error.get("code")),
+        "graph_error_subcode": _safe_graph_error_code(
+            error.get("error_subcode")
+        ),
+        "graph_error_type": graph_error_type,
+    }
+
+
+def _retry_after_seconds(response: requests.Response) -> float | None:
+    value = getattr(response, "headers", {}).get("Retry-After")
+    if value is None:
+        return 1.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not math.isfinite(seconds)
+        or seconds < 0
+        or seconds > MAX_RETRY_AFTER_SECONDS
+    ):
+        return None
+    return seconds
+
+
+def _post_facebook_comment_reply(
+    comment_id: str,
+    message: str,
+    author_id: str,
+    access_token: str,
+    version: str,
+) -> dict[str, Any]:
+    url = f"https://graph.facebook.com/v{version}/{comment_id}/comments"
+    reply_message = f"{message} @[{author_id}]"
+    for attempt in range(MAX_REPLY_ATTEMPTS):
+        try:
+            response = requests.post(
+                url,
+                data={
+                    "message": reply_message,
+                    "access_token": access_token,
+                },
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.ConnectTimeout as error:
+            if attempt + 1 < MAX_REPLY_ATTEMPTS:
+                continue
+            raise RuntimeError(
+                "Facebook connection timed out before the request was sent"
+            ) from error
+        except requests.RequestException as error:
+            raise FacebookReplyOutcomeUnknown(
+                "Facebook reply outcome is unknown"
+            ) from error
+
+        if response.status_code == 429:
+            retry_after = _retry_after_seconds(response)
+            if retry_after is not None and attempt + 1 < MAX_REPLY_ATTEMPTS:
+                time.sleep(retry_after)
+                continue
+            raise FacebookGraphAPIError(
+                "Facebook rate limit prevented the reply",
+                **_facebook_graph_error_details(response),
+            )
+
+        if response.status_code >= 500 or response.status_code == 408:
+            raise FacebookReplyOutcomeUnknown(
+                "Facebook reply outcome is unknown",
+                **_facebook_graph_error_details(response),
+            )
+        if not response.ok:
+            raise FacebookGraphAPIError(
+                "Facebook rejected the comment reply",
+                **_facebook_graph_error_details(response),
+            )
+
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise FacebookReplyOutcomeUnknown(
+                "Facebook returned an unusable reply result",
+                **_facebook_graph_error_details(response),
+            ) from error
+        if not isinstance(data, dict) or "error" in data:
+            raise FacebookGraphAPIError(
+                "Facebook rejected the comment reply",
+                **_facebook_graph_error_details(response, payload=data),
+            )
+        if not data.get("id"):
+            raise FacebookReplyOutcomeUnknown(
+                "Facebook did not confirm the reply ID",
+                **_facebook_graph_error_details(response, payload=data),
+            )
+        return data
+
+    raise RuntimeError("Facebook comment reply was not sent")
+
+
 async def process_facebook_comment(event: dict[str, Any]) -> None:
     comment_id = event.get("comment_id")
     if not comment_id:
         return
 
-    allowed_page_id = get_allowed_facebook_page_id()
-    event_page_id = str(event.get("page_id") or "")
-    if allowed_page_id and event_page_id != str(allowed_page_id):
+    event_page_id = str(event.get("page_id") or "").strip()
+    connected_page = get_connected_facebook_page(
+        page_id=event_page_id,
+        db_engine=engine,
+    )
+    if not connected_page:
         logger.info(
-            "Skipping comment processing for comment_id=%s on non-allowed page_id=%s",
+            "Skipping Facebook comment for inactive or unconnected Page "
+            "(comment_id=%s)",
             comment_id,
-            event_page_id,
         )
+        _set_processed_comment_status(str(comment_id), "skipped")
+        return
+    token, connected_page_id, social_account_id = connected_page
+    if connected_page_id != event_page_id:
+        _set_processed_comment_status(str(comment_id), "skipped")
         return
 
     post_id = event.get("post_id")
     if not post_id:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'skipped' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+        _set_processed_comment_status(str(comment_id), "skipped")
         return
 
+    post_id = str(post_id)
     alt_post_id = (
         post_id.split("_", 1)[1]
-        if "_" in str(post_id)
-        else f"{event.get('page_id')}_{post_id}"
+        if "_" in post_id
+        else f"{event_page_id}_{post_id}"
     )
-
     statement = text(
         "SELECT p.product_name, p.selling_price, s.social_account_id, s.external_post_id "
         "FROM public.social_media_posts AS s "
         "JOIN public.products AS p ON p.product_id = s.product_id "
         "WHERE s.platform = 'Facebook' "
         "AND s.status = 1 "
-        "AND (s.external_post_id = :post_id OR s.external_post_id = :alt_post_id)"
+        "AND (s.social_account_id = :social_account_id "
+        "OR s.social_account_id IS NULL) "
+        "AND (s.external_post_id = :post_id OR s.external_post_id = :alt_post_id) "
+        "ORDER BY CASE WHEN s.social_account_id = :social_account_id "
+        "THEN 0 ELSE 1 END, s.social_post_id DESC LIMIT 1"
     )
     with engine.connect() as connection:
         product = connection.execute(
             statement,
-            {"post_id": str(post_id), "alt_post_id": str(alt_post_id)},
+            {
+                "post_id": post_id,
+                "alt_post_id": alt_post_id,
+                "social_account_id": social_account_id,
+            },
         ).mappings().first()
 
     if product is None:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'skipped' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+        logger.info(
+            "No active Facebook product mapping for comment_id=%s",
+            comment_id,
+        )
+        _set_processed_comment_status(str(comment_id), "skipped")
         return
 
     raw_price = product["selling_price"]
     price = str(raw_price) if raw_price is not None else "Not available"
     comment_text = event.get("comment_text")
     if not isinstance(comment_text, str) or not comment_text.strip():
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'skipped' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+        _set_processed_comment_status(str(comment_id), "skipped")
         return
 
     from_id = event.get("from_id")
-    page_id = event.get("page_id")
-    configured_page_id = os.getenv("META_PAGE_ID")
-    if from_id and (
-        (page_id and str(from_id) == str(page_id))
-        or (configured_page_id and str(from_id) == str(configured_page_id))
-    ):
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'self' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+    if from_id and str(from_id) == event_page_id:
+        _set_processed_comment_status(str(comment_id), "skipped")
+        return
+    if not isinstance(from_id, str) or re.fullmatch(r"[0-9]+", from_id) is None:
+        logger.info(
+            "Skipping Facebook comment without a valid commenter Page-scoped ID "
+            "(comment_id=%s)",
+            comment_id,
+        )
+        _set_processed_comment_status(str(comment_id), "skipped")
         return
 
     try:
@@ -236,103 +374,79 @@ async def process_facebook_comment(event: dict[str, Any]) -> None:
         )
     except Exception as error:
         logger.error(
-            "AI reply generation failed for Facebook comment_id=%s (error_type=%s)",
+            "AI reply generation failed for Facebook comment_id=%s "
+            "(error_type=%s)",
             comment_id,
             type(error).__name__,
         )
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'failed' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
-        return
-
-    token = None
-    post_social_account_id = product.get("social_account_id")
-    event_page_id = event.get("page_id")
-
-    # Priority 1: Exact Facebook Page associated with the original post
-    if post_social_account_id:
-        connected_page = get_connected_facebook_page(
-            social_account_id=post_social_account_id,
-            db_engine=engine,
-        )
-        if connected_page:
-            token = connected_page[0]
-
-    # Priority 2: If post lacked social_account_id (legacy post), resolve by event page_id
-    if not token and event_page_id:
-        connected_page = get_connected_facebook_page(
-            page_id=event_page_id,
-            db_engine=engine,
-        )
-        if connected_page:
-            token = connected_page[0]
-
-    # Priority 3: Fallback to environment variable if no connected Page in DB
-    if not token:
-        token = os.getenv("META_PAGE_ACCESS_TOKEN")
-
-    if not token:
-        logger.error("Facebook Page access token is not configured")
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'failed' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+        _set_processed_comment_status(str(comment_id), "failed")
         return
 
     try:
         version = meta_graph_api_version().removeprefix("v")
-        response = await asyncio.to_thread(
-            requests.post,
-            f"https://graph.facebook.com/v{version}/{comment_id}/comments",
-            data={"message": reply, "access_token": token},
-            timeout=20,
+        data = await asyncio.to_thread(
+            _post_facebook_comment_reply,
+            str(comment_id),
+            reply,
+            from_id,
+            token,
+            version,
         )
-        data = response.json() if response.content else {}
-        if not response.ok or not isinstance(data, dict) or "error" in data:
-            raise RuntimeError(f"Facebook Graph API error: {data.get('error')}")
+    except FacebookReplyOutcomeUnknown as error:
+        logger.warning(
+            "Facebook reply outcome is unknown for comment_id=%s "
+            "(error_type=%s, http_status=%s, graph_error_code=%s, "
+            "graph_error_subcode=%s, graph_error_type=%s); "
+            "automatic retry suppressed",
+            comment_id,
+            type(error).__name__,
+            error.http_status,
+            error.graph_error_code,
+            error.graph_error_subcode,
+            error.graph_error_type,
+        )
+        _set_processed_comment_status(str(comment_id), "unknown")
+        return
+    except FacebookGraphAPIError as error:
+        logger.error(
+            "Facebook comment reply rejected for comment_id=%s "
+            "(error_type=%s, http_status=%s, graph_error_code=%s, "
+            "graph_error_subcode=%s, graph_error_type=%s)",
+            comment_id,
+            type(error).__name__,
+            error.http_status,
+            error.graph_error_code,
+            error.graph_error_subcode,
+            error.graph_error_type,
+        )
+        _set_processed_comment_status(str(comment_id), "failed")
+        return
     except Exception as error:
         logger.error(
             "Facebook comment reply failed for comment_id=%s (error_type=%s)",
             comment_id,
             type(error).__name__,
         )
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "UPDATE public.facebook_processed_comments "
-                    "SET status = 'failed' WHERE comment_id = :comment_id"
-                ),
-                {"comment_id": str(comment_id)},
-            )
+        _set_processed_comment_status(str(comment_id), "failed")
         return
 
-    reply_comment_id = data.get("id") if isinstance(data, dict) else None
+    reply_comment_id = data["id"]
     with engine.begin() as connection:
         connection.execute(
             text(
                 "UPDATE public.facebook_processed_comments "
-                "SET status = 'sent' WHERE comment_id = :comment_id"
+                "SET status = 'replied' WHERE comment_id = :comment_id"
             ),
             {"comment_id": str(comment_id)},
         )
-        if reply_comment_id:
-            connection.execute(
-                text(
-                    "INSERT INTO public.facebook_processed_comments "
-                    "(comment_id, status) VALUES (:comment_id, 'self') "
-                    "ON CONFLICT (comment_id) DO NOTHING"
-                ),
-                {"comment_id": str(reply_comment_id)},
-            )
+        connection.execute(
+            text(
+                "INSERT INTO public.facebook_processed_comments "
+                "(comment_id, status) VALUES (:comment_id, 'skipped') "
+                "ON CONFLICT (comment_id) DO NOTHING"
+            ),
+            {"comment_id": str(reply_comment_id)},
+        )
 
 
 def handle_facebook_feed_comments(
@@ -341,7 +455,6 @@ def handle_facebook_feed_comments(
     db_engine=None,
 ) -> int:
     events = _facebook_comment_events(payload)
-    allowed_page_id = get_allowed_facebook_page_id(db_engine=db_engine)
     active_engine = db_engine or engine
 
     enqueued_count = 0
@@ -350,12 +463,16 @@ def handle_facebook_feed_comments(
         if not comment_id:
             continue
 
-        event_page_id = str(event.get("page_id") or "")
-        if allowed_page_id and event_page_id != str(allowed_page_id):
+        event_page_id = str(event.get("page_id") or "").strip()
+        connected_page = get_connected_facebook_page(
+            page_id=event_page_id,
+            db_engine=active_engine,
+        )
+        if not connected_page:
             logger.info(
-                "Ignoring Facebook comment for page_id=%s; only Auto Demo Lab (%s) is allowed for automated replies",
-                event_page_id,
-                allowed_page_id,
+                "Ignoring Facebook comment from inactive or unconnected Page "
+                "(comment_id=%s)",
+                comment_id,
             )
             continue
 
@@ -374,20 +491,12 @@ def handle_facebook_feed_comments(
             continue
 
         from_id = event.get("from_id")
-        page_id = event.get("page_id")
-        configured_page_id = os.getenv("META_PAGE_ID")
-        if from_id and (
-            (page_id and str(from_id) == str(page_id))
-            or (configured_page_id and str(from_id) == str(configured_page_id))
-        ):
-            with active_engine.begin() as connection:
-                connection.execute(
-                    text(
-                        "UPDATE public.facebook_processed_comments "
-                        "SET status = 'self' WHERE comment_id = :comment_id"
-                    ),
-                    {"comment_id": str(comment_id)},
-                )
+        if from_id and str(from_id) == event_page_id:
+            _set_processed_comment_status(
+                str(comment_id),
+                "skipped",
+                db_engine=active_engine,
+            )
             continue
 
         background_tasks.add_task(process_facebook_comment, event)

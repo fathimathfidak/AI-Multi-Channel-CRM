@@ -22,6 +22,7 @@ from backend.config import (
 from backend.database import engine
 from backend.date_time import opt_in_utc_timestamp_metadata_cursor
 from backend.lead_assignment import assign_lead_and_notify
+from backend.lead_scoring.v1.service import refresh_lead_safely
 from backend.lead_phone_identity import (
     classify_lead_phone_rows,
     lock_canonical_phone,
@@ -207,15 +208,17 @@ def _save_lead_to_crm(lead_data: dict[str, str | None]) -> bool:
                 logger.info("Skipping duplicate Meta lead")
                 return False
 
-            assign_lead_and_notify(cursor, int(inserted[0]))
+            lead_id = int(inserted[0])
+            assign_lead_and_notify(cursor, lead_id)
         connection.commit()
-        return True
     except Exception:
         connection.rollback()
         raise
     finally:
         connection.close()
 
+    refresh_lead_safely(lead_id)
+    return True
 
 @router.get("")
 def verify_meta_leads_webhook(request: Request) -> PlainTextResponse:

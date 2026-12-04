@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -17,7 +18,7 @@ import requests
 from sqlalchemy import text
 
 from backend.ai_service import generate_product_reply
-from backend.config import meta_app_secret, meta_graph_api_version
+from backend.config import instagram_app_secret, meta_graph_api_version
 from backend.database import engine
 from backend.instagram_integration import (
     REQUEST_TIMEOUT_SECONDS,
@@ -134,7 +135,7 @@ def _webhook_diagnostic_shape(
 
 
 def _comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract comment details from Instagram webhook changes."""
+    """Extract Instagram comment changes, including comments that mention us."""
     events: list[dict[str, Any]] = []
     if payload.get("object") != "instagram":
         return events
@@ -171,9 +172,186 @@ def _comment_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 "media_id": (
                     media.get("id") if isinstance(media, dict) else None
                 ),
+                "parent_id": value.get("parent_id"),
+                "timestamp": value.get("timestamp"),
             })
 
     return events
+
+
+def _is_business_author(author: Any, account: Any) -> bool:
+    if not isinstance(author, dict):
+        return False
+    author_id = author.get("id")
+    username = author.get("username")
+    return bool(
+        (
+            author_id is not None
+            and str(author_id) == str(account["external_account_id"])
+        )
+        or (
+            username
+            and account.get("username")
+            and str(username).strip().casefold()
+            == str(account["username"]).strip().casefold()
+        )
+    )
+
+
+def _parse_graph_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _load_comment_thread_context(
+    account: Any,
+    token: str,
+    version: str,
+    parent_id: str,
+    comment_id: str,
+    author_id: Any,
+    comment_timestamp: Any,
+) -> tuple[str, tuple[str, ...], str | None]:
+    current_timestamp = _parse_graph_timestamp(comment_timestamp)
+    if current_timestamp is None:
+        current_response = requests.get(
+            f"https://graph.instagram.com/v{version}/{comment_id}",
+            params={
+                "fields": "id,timestamp",
+                "access_token": token,
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        current_comment = _json_response(current_response)
+        if (
+            not isinstance(current_comment, dict)
+            or str(current_comment.get("id")) != str(comment_id)
+        ):
+            raise RuntimeError("Meta did not return the current comment")
+        current_timestamp = _parse_graph_timestamp(
+            current_comment.get("timestamp")
+        )
+        if current_timestamp is None:
+            raise RuntimeError("Meta did not return the comment timestamp")
+
+    ancestors: list[dict[str, Any]] = []
+    seen_ids = {str(comment_id)}
+    current_id = str(parent_id)
+
+    for _ in range(10):
+        if current_id in seen_ids:
+            raise RuntimeError("Instagram comment thread contains a cycle")
+        seen_ids.add(current_id)
+        response = requests.get(
+            f"https://graph.instagram.com/v{version}/{current_id}",
+            params={
+                "fields": "id,text,from,username,parent_id,timestamp",
+                "access_token": token,
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        parent = _json_response(response)
+        if not isinstance(parent, dict) or str(parent.get("id")) != current_id:
+            raise RuntimeError("Meta did not return the parent comment")
+        ancestors.append(parent)
+        next_parent_id = parent.get("parent_id")
+        if not next_parent_id:
+            root_id = current_id
+            break
+        current_id = str(next_parent_id)
+    else:
+        raise RuntimeError("Instagram comment thread is too deep")
+
+    replies_response = requests.get(
+        f"https://graph.instagram.com/v{version}/{root_id}/replies",
+        params={
+            "fields": "id,text,from,username,parent_id,timestamp",
+            "limit": 100,
+            "access_token": token,
+        },
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    replies_result = _json_response(replies_response)
+    replies = replies_result.get("data")
+    if not isinstance(replies, list):
+        raise RuntimeError("Meta did not return comment replies")
+
+    comments_by_id = {
+        str(parent["id"]): parent
+        for parent in ancestors
+        if parent.get("id") is not None
+    }
+    for reply in replies:
+        if not isinstance(reply, dict):
+            continue
+        reply_id = reply.get("id")
+        if reply_id is None or str(reply_id) == str(comment_id):
+            continue
+        reply_timestamp = _parse_graph_timestamp(reply.get("timestamp"))
+        if reply_timestamp is None or reply_timestamp >= current_timestamp:
+            continue
+        comments_by_id[str(reply_id)] = reply
+
+    context: list[str] = []
+    customer_username: str | None = None
+    sorted_comments = sorted(
+        comments_by_id.values(),
+        key=lambda comment: (
+            _parse_graph_timestamp(comment.get("timestamp"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        ),
+    )
+    for comment in sorted_comments:
+        author = comment.get("from")
+        if not isinstance(author, dict):
+            author = {"username": comment.get("username")}
+        elif not author.get("username") and comment.get("username"):
+            author = {**author, "username": comment["username"]}
+        if (
+            author_id is not None
+            and author.get("id") is not None
+            and str(author["id"]) == str(author_id)
+        ):
+            customer_username = author.get("username")
+        text_value = comment.get("text")
+        if (
+            not _is_business_author(author, account)
+            and isinstance(text_value, str)
+            and text_value.strip()
+        ):
+            context.append(text_value.strip())
+    return root_id, tuple(context), customer_username
+
+
+def _is_valid_instagram_username(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(
+        r"[A-Za-z0-9._]{1,30}",
+        value,
+    ) is not None
+
+
+def _mentions_business_account(message: str, username: Any) -> bool:
+    if not _is_valid_instagram_username(username):
+        return False
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9._])@{re.escape(username)}"
+        r"(?![A-Za-z0-9._])",
+        re.IGNORECASE,
+    )
+    return pattern.search(message) is not None
+
+
+def _prefix_customer_mention(reply: str, username: Any) -> str:
+    if not _is_valid_instagram_username(username):
+        return reply
+    return f"@{username} {reply}"
 
 
 def _set_comment_status(comment_id: str, status: str) -> None:
@@ -255,16 +433,6 @@ async def _process_claimed_comment(
         )
         _set_comment_status(comment_id, "skipped")
 
-    media_id = event["media_id"]
-    if not media_id:
-        skip("missing_media_id")
-        return
-
-    comment_text = event["comment_text"]
-    if not isinstance(comment_text, str) or not comment_text.strip():
-        skip("missing_text")
-        return
-
     account_id = event["instagram_account_id"]
     account = _active_instagram_account(account_id)
 
@@ -291,8 +459,22 @@ async def _process_claimed_comment(
         )
         return
 
+    media_id = event.get("media_id")
+    if not media_id:
+        skip("missing_media_id")
+        return
+
+    comment_text = event.get("comment_text")
+    if not isinstance(comment_text, str) or not comment_text.strip():
+        skip("missing_text")
+        return
+
     author_id = event.get("author_id") or event.get("from_id")
     from_username = event.get("from_username")
+    reply_via_mentions = _mentions_business_account(
+        comment_text,
+        account.get("username"),
+    )
     is_self_comment = (
         (
             author_id is not None
@@ -315,8 +497,64 @@ async def _process_claimed_comment(
         skip("own_account_comment")
         return
 
+    reply_target_id = comment_id
+    conversation_context: tuple[str, ...] = ()
+    token: str | None = None
+    version: str | None = None
+    parent_id = event.get("parent_id")
+    if parent_id:
+        try:
+            if token is None:
+                token = await asyncio.to_thread(_valid_token, account)
+                version = meta_graph_api_version().removeprefix("v")
+            if version is None:
+                version = meta_graph_api_version().removeprefix("v")
+            (
+                reply_target_id,
+                conversation_context,
+                thread_username,
+            ) = await asyncio.to_thread(
+                _load_comment_thread_context,
+                account,
+                token,
+                version,
+                str(parent_id),
+                comment_id,
+                author_id,
+                event.get("timestamp"),
+            )
+            if (
+                not _is_valid_instagram_username(from_username)
+                and _is_valid_instagram_username(thread_username)
+            ):
+                from_username = thread_username
+            _log_webhook_diagnostic(
+                request_id,
+                event_index,
+                "thread_context",
+                result="loaded",
+                prior_customer_comments=len(conversation_context),
+            )
+        except (
+            HTTPException,
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ):
+            reply_target_id = str(parent_id)
+            _log_webhook_diagnostic(
+                request_id,
+                event_index,
+                "thread_context",
+                result="unavailable",
+            )
+            _set_comment_status(comment_id, "failed")
+            return
+
     statement = text(
-        "SELECT p.product_name, p.selling_price "
+        "SELECT p.product_name, p.product_description, p.selling_price, "
+        "p.discount_percentage, p.tax_percentage "
         "FROM public.social_media_posts AS s "
         "JOIN public.products AS p ON p.product_id = s.product_id "
         "WHERE s.platform = 'Instagram' "
@@ -344,8 +582,8 @@ async def _process_claimed_comment(
     _log_webhook_diagnostic(
         request_id,
         event_index,
-        "ai",
-        ai_result="started",
+        "reply",
+        reply_result="started",
     )
     try:
         reply = await asyncio.to_thread(
@@ -353,13 +591,20 @@ async def _process_claimed_comment(
             str(product["product_name"]),
             price,
             comment_text,
+            product_facts={
+                "selling_price": product["selling_price"],
+                "discount_percentage": product["discount_percentage"],
+                "product_description": product["product_description"],
+                "tax_percentage": product["tax_percentage"],
+            },
+            conversation_context=conversation_context,
         )
     except requests.RequestException:
         _log_webhook_diagnostic(
             request_id,
             event_index,
-            "ai",
-            ai_result="failed",
+            "reply",
+            reply_result="failed",
         )
         _set_comment_status(comment_id, "failed")
         return
@@ -367,22 +612,35 @@ async def _process_claimed_comment(
         _log_webhook_diagnostic(
             request_id,
             event_index,
-            "ai",
-            ai_result="failed",
+            "reply",
+            reply_result="failed",
         )
         _set_comment_status(comment_id, "failed")
         return
 
+    if not isinstance(reply, str) or not reply.strip():
+        _log_webhook_diagnostic(
+            request_id,
+            event_index,
+            "reply",
+            reply_result="failed",
+        )
+        _set_comment_status(comment_id, "failed")
+        return
+    reply = _prefix_customer_mention(reply, from_username)
+
     _log_webhook_diagnostic(
         request_id,
         event_index,
-        "ai",
-        ai_result="success",
+        "reply",
+        reply_result="success",
     )
 
     try:
-        token = await asyncio.to_thread(_valid_token, account)
-        version = meta_graph_api_version().removeprefix("v")
+        if token is None:
+            token = await asyncio.to_thread(_valid_token, account)
+        if version is None:
+            version = meta_graph_api_version().removeprefix("v")
     except (HTTPException, RuntimeError, ValueError, TypeError):
         _log_webhook_diagnostic(
             request_id,
@@ -395,11 +653,27 @@ async def _process_claimed_comment(
         return
 
     try:
+        if reply_via_mentions:
+            reply_url = (
+                f"https://graph.instagram.com/v{version}/"
+                f"{account['external_account_id']}/mentions"
+            )
+            reply_data = {
+                "comment_id": comment_id,
+                "media_id": str(media_id),
+                "message": reply,
+                "access_token": token,
+            }
+        else:
+            reply_url = (
+                f"https://graph.instagram.com/v{version}/"
+                f"{reply_target_id}/replies"
+            )
+            reply_data = {"message": reply, "access_token": token}
         response = await asyncio.to_thread(
             requests.post,
-            f"https://graph.instagram.com/v{version}/"
-            f"{comment_id}/replies",
-            data={"message": reply, "access_token": token},
+            reply_url,
+            data=reply_data,
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
     except requests.RequestException:
@@ -419,6 +693,16 @@ async def _process_claimed_comment(
         "public_reply",
         http_status=response.status_code,
     )
+    if response.status_code == 408 or response.status_code >= 500:
+        _log_webhook_diagnostic(
+            request_id,
+            event_index,
+            "public_reply",
+            result="unknown",
+        )
+        _set_comment_status(comment_id, "unknown")
+        return
+
     try:
         reply_result = _json_response(response)
     except (RuntimeError, ValueError, TypeError):
@@ -431,22 +715,38 @@ async def _process_claimed_comment(
         _set_comment_status(comment_id, "failed")
         return
 
-    _set_comment_status(comment_id, "replied")
-
-    # Mark the reply generated by this integration as self-authored.
     reply_comment_id = (
         reply_result.get("id") if isinstance(reply_result, dict) else None
     )
-    if reply_comment_id:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "INSERT INTO public.instagram_processed_comments "
-                    "(comment_id, status) VALUES (:comment_id, 'self') "
-                    "ON CONFLICT (comment_id) DO NOTHING"
-                ),
-                {"comment_id": str(reply_comment_id)},
-            )
+    if not isinstance(reply_comment_id, (str, int)) or not str(
+        reply_comment_id
+    ).strip():
+        _log_webhook_diagnostic(
+            request_id,
+            event_index,
+            "public_reply",
+            result="unknown",
+        )
+        _set_comment_status(comment_id, "unknown")
+        return
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE public.instagram_processed_comments "
+                "SET status = 'replied', updated_at = CURRENT_TIMESTAMP "
+                "WHERE comment_id = :comment_id"
+            ),
+            {"comment_id": comment_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO public.instagram_processed_comments "
+                "(comment_id, status) VALUES (:comment_id, 'skipped') "
+                "ON CONFLICT (comment_id) DO NOTHING"
+            ),
+            {"comment_id": str(reply_comment_id)},
+        )
 
     _log_webhook_diagnostic(
         request_id,
@@ -508,7 +808,8 @@ async def process_instagram_comment(event: dict[str, Any]) -> None:
         return
 
     statement = text(
-        "SELECT p.product_name, p.selling_price "
+        "SELECT p.product_name, p.product_description, p.selling_price, "
+        "p.discount_percentage, p.tax_percentage "
         "FROM public.social_media_posts AS s "
         "JOIN public.products AS p ON p.product_id = s.product_id "
         "WHERE s.platform = 'Instagram' "
@@ -615,7 +916,7 @@ async def process_instagram_comment(event: dict[str, Any]) -> None:
             connection.execute(
                 text(
                     "UPDATE public.instagram_processed_comments "
-                    "SET status = 'self' WHERE comment_id = :comment_id"
+                    "SET status = 'skipped' WHERE comment_id = :comment_id"
                 ),
                 {"comment_id": str(comment_id)},
             )
@@ -631,6 +932,12 @@ async def process_instagram_comment(event: dict[str, Any]) -> None:
             str(product["product_name"]),
             price,
             comment_text,
+            product_facts={
+                "selling_price": product["selling_price"],
+                "discount_percentage": product["discount_percentage"],
+                "product_description": product["product_description"],
+                "tax_percentage": product["tax_percentage"],
+            },
         )
     except Exception as error:
         logger.error(
@@ -680,11 +987,28 @@ async def process_instagram_comment(event: dict[str, Any]) -> None:
     reply_comment_id = (
         reply_result.get("id") if isinstance(reply_result, dict) else None
     )
+    if not isinstance(reply_comment_id, (str, int)) or not str(
+        reply_comment_id
+    ).strip():
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE public.instagram_processed_comments "
+                    "SET status = 'unknown' WHERE comment_id = :comment_id"
+                ),
+                {"comment_id": str(comment_id)},
+            )
+        logger.warning(
+            "Instagram reply response was ambiguous for comment_id=%s",
+            comment_id,
+        )
+        return
+
     with engine.begin() as connection:
         connection.execute(
             text(
                 "UPDATE public.instagram_processed_comments "
-                "SET status = 'sent' WHERE comment_id = :comment_id"
+                "SET status = 'replied' WHERE comment_id = :comment_id"
             ),
             {"comment_id": str(comment_id)},
         )
@@ -692,7 +1016,7 @@ async def process_instagram_comment(event: dict[str, Any]) -> None:
             connection.execute(
                 text(
                     "INSERT INTO public.instagram_processed_comments "
-                    "(comment_id, status) VALUES (:comment_id, 'self') "
+                    "(comment_id, status) VALUES (:comment_id, 'skipped') "
                     "ON CONFLICT (comment_id) DO NOTHING"
                 ),
                 {"comment_id": str(reply_comment_id)},
@@ -711,7 +1035,7 @@ async def receive_instagram_webhook(
 ) -> dict[str, Any]:
     """Process Instagram comment events and acknowledge webhook delivery."""
     try:
-        app_secret = meta_app_secret()
+        app_secret = instagram_app_secret()
     except RuntimeError as error:
         raise HTTPException(
             status_code=503,
@@ -873,7 +1197,7 @@ async def receive_instagram_webhook(
                 connection.execute(
                     text(
                         "UPDATE public.instagram_processed_comments "
-                        "SET status = 'self' WHERE comment_id = :comment_id"
+                        "SET status = 'skipped' WHERE comment_id = :comment_id"
                     ),
                     {"comment_id": str(comment_id)},
                 )

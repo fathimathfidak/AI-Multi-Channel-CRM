@@ -11,3 +11,6 @@ PyJWT
 pwdlib[argon2]
 cryptography>=44.0.0
 phonenumberslite==9.0.42
+numpy>=1.26,<3
+scikit-learn>=1.5,<2
+joblib>=1.4,<2

@@ -25,8 +25,36 @@ const product = {
   updated_at: "2026-11-18T10:30:00",
 };
 
-async function mockProducts(page: import("@playwright/test").Page) {
+const facebookPage = {
+  social_account_id: 42,
+  platform: "Facebook",
+  external_account_id_masked: "****7890",
+  username: "Test Facebook Page",
+  account_type: "Page",
+  status: 1,
+};
+
+type MockOptions = {
+  products?: Array<Omit<typeof product, "image_path"> & { image_path: string | null }>;
+  publishStatus?: number;
+  holdFacebookPublish?: boolean;
+};
+
+async function mockProducts(
+  page: import("@playwright/test").Page,
+  options: MockOptions = {},
+) {
   let deleteCount = 0;
+  let facebookPublishCount = 0;
+  let socialMediaPostsRefreshCount = 0;
+  let facebookPublishBody: unknown = null;
+  let releaseFacebookPublish: (() => void) | null = null;
+  const facebookPublishGate = options.holdFacebookPublish
+    ? new Promise<void>((resolve) => {
+        releaseFacebookPublish = resolve;
+      })
+    : null;
+  const products = options.products ?? [product];
   await page.addInitScript(() => {
     window.sessionStorage.setItem("access_token", "synthetic-admin-session");
   });
@@ -51,10 +79,13 @@ async function mockProducts(page: import("@playwright/test").Page) {
       });
     }
     if (url.pathname === "/admin/settings/integrations/facebook") {
-      return route.fulfill({ headers: corsHeaders, json: { accounts: [] } });
+      return route.fulfill({
+        headers: corsHeaders,
+        json: { accounts: [facebookPage] },
+      });
     }
     if (url.pathname === "/admin/products" && request.method() === "GET") {
-      return route.fulfill({ headers: corsHeaders, json: { products: [product] } });
+      return route.fulfill({ headers: corsHeaders, json: { products } });
     }
     if (url.pathname === "/admin/products/14" && request.method() === "GET") {
       return route.fulfill({ headers: corsHeaders, json: { product } });
@@ -63,20 +94,56 @@ async function mockProducts(page: import("@playwright/test").Page) {
       deleteCount += 1;
       return route.fulfill({ headers: corsHeaders, json: { product_id: 14 } });
     }
-    if (url.pathname === "/admin/products/14/publish/facebook") {
-      return route.fulfill({ headers: corsHeaders, json: { success: true } });
+    if (url.pathname === "/admin/social-media-posts" && request.method() === "GET") {
+      socialMediaPostsRefreshCount += 1;
+      return route.fulfill({
+        headers: corsHeaders,
+        json: {
+          social_media_posts: [{
+            product_id: product.product_id,
+            platform: "Facebook",
+            external_post_id: "123456789_555",
+            status: 1,
+          }],
+        },
+      });
+    }
+    if (
+      url.pathname === "/admin/products/14/publish/facebook"
+      && request.method() === "POST"
+    ) {
+      facebookPublishCount += 1;
+      facebookPublishBody = request.postDataJSON();
+      if (facebookPublishGate) await facebookPublishGate;
+      if (options.publishStatus && options.publishStatus >= 400) {
+        return route.fulfill({
+          status: options.publishStatus,
+          headers: corsHeaders,
+          json: { detail: "Mock Facebook publishing error." },
+        });
+      }
+      return route.fulfill({
+        headers: corsHeaders,
+        json: { success: true, external_post_id: "123456789_555" },
+      });
     }
     if (url.pathname === "/admin/products/14/publish/instagram") {
       return route.fulfill({ headers: corsHeaders, json: { success: true } });
     }
     return route.fulfill({ status: 404, headers: corsHeaders, json: {} });
   });
-  return () => deleteCount;
+  return {
+    getDeleteCount: () => deleteCount,
+    getFacebookPublishCount: () => facebookPublishCount,
+    getSocialMediaPostsRefreshCount: () => socialMediaPostsRefreshCount,
+    getFacebookPublishBody: () => facebookPublishBody,
+    releaseFacebookPublish: () => releaseFacebookPublish?.(),
+  };
 }
 
 for (const width of [1366, 1440]) {
   test(`Admin Products has 9 columns and no desktop overflow at ${width}px`, async ({ page }) => {
-    const getDeleteCount = await mockProducts(page);
+    const mocks = await mockProducts(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/admin/products", { waitUntil: "domcontentloaded" });
 
@@ -104,7 +171,7 @@ for (const width of [1366, 1440]) {
 
     await expect(row.getByRole("button", { name: `Edit ${product.product_name}` })).toHaveCount(1);
     await expect(row.getByRole("button", { name: `Delete ${product.product_name}` })).toHaveCount(1);
-    await expect(row.getByRole("button", { name: /Publish/ })).toHaveCount(0);
+    await expect(row.getByRole("button", { name: "Publish to Facebook" })).toHaveCount(1);
 
     const tableMetrics = await table.evaluate((element) => ({
       clientWidth: element.clientWidth,
@@ -131,9 +198,87 @@ for (const width of [1366, 1440]) {
     });
     await row.getByRole("button", { name: `Delete ${product.product_name}` }).click();
     expect(confirmation).toBe("Delete this product? This action cannot be undone.");
-    expect(getDeleteCount()).toBe(1);
+    expect(mocks.getDeleteCount()).toBe(1);
   });
 }
+
+test("Facebook publishing confirms the selected Page and refreshes its active mapping", async ({ page }) => {
+  const mocks = await mockProducts(page, { holdFacebookPublish: true });
+  await page.goto("/admin/products", { waitUntil: "domcontentloaded" });
+  await page.getByLabel("Target Facebook Page").selectOption(String(facebookPage.social_account_id));
+
+  let confirmation = "";
+  page.once("dialog", async (dialog) => {
+    confirmation = dialog.message();
+    await dialog.accept();
+  });
+
+  const publishRequest = page.waitForRequest(
+    (request) => request.url().endsWith("/admin/products/14/publish/facebook"),
+  );
+  await page.getByRole("button", { name: "Publish to Facebook" }).click();
+  const request = await publishRequest;
+
+  expect(confirmation).toContain(product.product_name);
+  expect(confirmation).toContain(facebookPage.username);
+  expect(request.postDataJSON()).toEqual({
+    social_account_id: facebookPage.social_account_id,
+  });
+  await expect(page.getByRole("button", { name: "Publishing..." })).toBeDisabled();
+  await page.getByRole("button", { name: "Publishing..." }).dispatchEvent("click");
+  expect(mocks.getFacebookPublishCount()).toBe(1);
+  mocks.releaseFacebookPublish();
+
+  await expect(page.getByRole("status")).toContainText(
+    "Active Social Media Post mapping refreshed (Post ID: 123456789_555).",
+  );
+  expect(mocks.getSocialMediaPostsRefreshCount()).toBe(1);
+});
+
+test("Facebook publishing does not send a request when confirmation is cancelled", async ({ page }) => {
+  const mocks = await mockProducts(page);
+  await page.goto("/admin/products", { waitUntil: "domcontentloaded" });
+
+  page.once("dialog", async (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Publish to Facebook" }).click();
+
+  expect(mocks.getFacebookPublishCount()).toBe(0);
+  expect(mocks.getSocialMediaPostsRefreshCount()).toBe(0);
+});
+
+test("Facebook publishing shows API errors without refreshing mappings", async ({ page }) => {
+  const mocks = await mockProducts(page, { publishStatus: 502 });
+  await page.goto("/admin/products", { waitUntil: "domcontentloaded" });
+
+  page.once("dialog", async (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Publish to Facebook" }).click();
+
+  await expect(page.locator("p[role='alert']")).toContainText("Mock Facebook publishing error.");
+  expect(mocks.getFacebookPublishCount()).toBe(1);
+  expect(mocks.getSocialMediaPostsRefreshCount()).toBe(0);
+});
+
+test("Facebook publish action is limited to active products with images", async ({ page }) => {
+  const noImageProduct = {
+    ...product,
+    product_id: 15,
+    product_name: "No image product",
+    image_path: null,
+  };
+  const inactiveProduct = {
+    ...product,
+    product_id: 16,
+    product_name: "Inactive product",
+    status: 2,
+  };
+  await mockProducts(page, { products: [product, noImageProduct, inactiveProduct] });
+  await page.goto("/admin/products", { waitUntil: "domcontentloaded" });
+
+  const rows = page.getByRole("table").locator("tbody tr");
+  await expect(rows.nth(0).getByRole("button", { name: "Publish to Facebook" })).toHaveCount(1);
+  await expect(rows.nth(1).getByRole("button", { name: "Publish to Facebook" })).toHaveCount(0);
+  await expect(rows.nth(2).getByRole("button", { name: "Publish to Facebook" })).toHaveCount(0);
+});
 
 test("Admin Products remains usable on mobile", async ({ page }) => {
   await mockProducts(page);

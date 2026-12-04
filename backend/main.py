@@ -63,12 +63,15 @@ from backend.company_reports import router as company_reports_router
 from backend.admin_dashboard import router as admin_dashboard_router
 from backend.email import router as email_router
 from backend.lead_details import router as lead_details_router
+from backend.lead_scoring.v1.router import router as lead_scoring_router
 from backend.routers.google_reviews import router as google_router
 from test_meta_lead import app as webhook_app
 
 
 app: FastAPI = webhook_app
 app.title = "Meta Lead CRM Backend"
+app.add_middleware(InstagramOAuthCallbackRedactionMiddleware)
+app.add_middleware(FacebookOAuthCallbackRedactionMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins(),
@@ -76,8 +79,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(InstagramOAuthCallbackRedactionMiddleware)
-app.add_middleware(FacebookOAuthCallbackRedactionMiddleware)
 
 
 class LoginRequest(BaseModel):
@@ -221,6 +222,7 @@ app.include_router(company_reports_router)
 app.include_router(admin_dashboard_router)
 app.include_router(email_router)
 app.include_router(lead_details_router)
+app.include_router(lead_scoring_router)
 app.include_router(google_router)
 
 @app.get("/health")
