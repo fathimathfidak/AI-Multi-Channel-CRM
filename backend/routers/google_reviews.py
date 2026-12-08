@@ -2,11 +2,11 @@ import os
 import urllib.parse
 import httpx
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Query, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select, insert, update
 
-from backend.auth import create_access_token
+from backend.auth import admin_user, create_access_token
 from backend.database import (
     engine,
     users_table,
@@ -438,3 +438,15 @@ async def sync_google_reviews(user_id: int):
         "total_fetched": len(reviews_data),
         "location": location_title,
     }
+
+
+@router.get("/mobile/reviews")
+def get_mobile_user_reviews(user: dict = Depends(admin_user)):
+    """Return reviews for the authenticated administrator's own account."""
+    return get_user_reviews(user["user_id"])
+
+
+@router.post("/mobile/sync-reviews")
+async def sync_mobile_user_reviews(user: dict = Depends(admin_user)):
+    """Sync reviews for the authenticated administrator's own account."""
+    return await sync_google_reviews(user["user_id"])

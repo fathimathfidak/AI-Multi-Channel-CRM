@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 import backend.company_reports as company_reports
 import backend.main as main
 from backend.auth import current_user
+from backend.date_time import normalize_datetime_input
 
 
 ADMIN = {"user_id": 5, "user_type_id": 1, "status": 1}
@@ -30,10 +31,22 @@ class Result:
         }]
 
 
+class YearlyResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self.rows
+
+
 class Connection:
-    def __init__(self):
+    def __init__(self, result=None):
         self.statement = ""
         self.parameters = {}
+        self.result = result or Result()
 
     def __enter__(self):
         return self
@@ -44,12 +57,12 @@ class Connection:
     def execute(self, statement, parameters):
         self.statement = str(statement)
         self.parameters = parameters
-        return Result()
+        return self.result
 
 
 class Engine:
-    def __init__(self):
-        self.connection = Connection()
+    def __init__(self, result=None):
+        self.connection = Connection(result)
 
     def connect(self):
         return self.connection
@@ -103,6 +116,89 @@ def test_monthly_sales_report_rejects_non_admin(monkeypatch):
 
     response = TestClient(main.app).get(
         "/admin/company-reports/monthly-sales?month=9&year=2026"
+    )
+
+    assert response.status_code == 403
+
+
+def test_yearly_sales_report_aggregates_existing_sales_and_payment_rules(monkeypatch):
+    rows = []
+    for month in range(1, 13):
+        rows.append({
+            "month_number": month,
+            "sales_count": 0,
+            "draft_sales": 0,
+            "confirmed_sales": 0,
+            "completed_sales": 0,
+            "cancelled_sales": 0,
+            "paid_sales": 0,
+            "total_revenue": Decimal("0"),
+            "paid_amount": Decimal("0"),
+            "outstanding_amount": Decimal("0"),
+        })
+    rows[0].update({
+        "sales_count": 2,
+        "completed_sales": 1,
+        "cancelled_sales": 1,
+        "paid_sales": 1,
+        "total_revenue": Decimal("200.00"),
+        "paid_amount": Decimal("80.00"),
+        "outstanding_amount": Decimal("120.00"),
+    })
+    rows[1].update({
+        "sales_count": 1,
+        "confirmed_sales": 1,
+        "total_revenue": Decimal("200.00"),
+        "outstanding_amount": Decimal("200.00"),
+    })
+    test_engine = Engine(YearlyResult(rows))
+    monkeypatch.setattr(company_reports, "engine", test_engine)
+    main.app.dependency_overrides[company_reports.admin_user] = lambda: ADMIN
+
+    response = TestClient(main.app).get(
+        "/admin/company-reports/yearly-sales?year=2026"
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["year"] == 2026
+    assert data["summary"] == {
+        "sales_count": 3,
+        "draft_sales": 0,
+        "confirmed_sales": 1,
+        "completed_sales": 1,
+        "cancelled_sales": 1,
+        "paid_sales": 1,
+        "total_revenue": "400.00",
+        "paid_amount": "80.00",
+        "outstanding_amount": "320.00",
+    }
+    assert len(data["monthly_breakdown"]) == 12
+    assert data["monthly_breakdown"][0]["total_revenue"] == "200.00"
+    assert data["monthly_breakdown"][1]["outstanding_amount"] == "200.00"
+    assert "crm_timestamp_metadata" in test_engine.connection.statement
+    assert "s.created_at >= :start_date" in test_engine.connection.statement
+    assert "s.created_at < :end_date" in test_engine.connection.statement
+    assert "sale_status = 3" in test_engine.connection.statement
+    assert "sale_status = 4" in test_engine.connection.statement
+    assert test_engine.connection.parameters == {
+        "start_date": datetime(2026, 1, 1),
+        "end_date": datetime(2027, 1, 1),
+        "standardized_start_epoch": normalize_datetime_input(
+            datetime(2026, 1, 1)
+        ).timestamp(),
+        "standardized_end_epoch": normalize_datetime_input(
+            datetime(2027, 1, 1)
+        ).timestamp(),
+    }
+
+
+def test_yearly_sales_report_rejects_non_admin(monkeypatch):
+    monkeypatch.setattr(company_reports, "engine", Engine())
+    main.app.dependency_overrides[current_user] = lambda: SALES_PERSON
+
+    response = TestClient(main.app).get(
+        "/admin/company-reports/yearly-sales?year=2026"
     )
 
     assert response.status_code == 403

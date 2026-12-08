@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   datetimeLocalToUtcIso,
   formatISTDateTime,
@@ -98,6 +98,167 @@ function money(value: string) {
   return value ? Number(value).toLocaleString("en-US", { minimumFractionDigits: 2 }) : "-";
 }
 
+type SearchableSaleOption = {
+  id: number;
+  label: string;
+  searchText: string;
+};
+
+function SearchableSaleField({
+  label,
+  searchLabel,
+  emptyMessage,
+  testId,
+  options,
+  value,
+  onChange,
+  required = false,
+  error,
+}: {
+  label: string;
+  searchLabel: string;
+  emptyMessage: string;
+  testId: string;
+  options: SearchableSaleOption[];
+  value: string;
+  onChange: (value: string) => void;
+  required?: boolean;
+  error?: string;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const fieldId = useId();
+  const fieldRef = useRef<HTMLDivElement>(null);
+  const selected = options.find((option) => String(option.id) === value);
+  const normalizedSearch = search.trim().toLowerCase();
+  const matches = options.filter((option) =>
+    option.searchText.toLowerCase().includes(normalizedSearch),
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    function closeOnOutsidePointer(event: PointerEvent) {
+      if (
+        event.target instanceof Node &&
+        !fieldRef.current?.contains(event.target)
+      ) {
+        setIsOpen(false);
+        setSearch("");
+      }
+    }
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () =>
+      document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [isOpen]);
+
+  function close() {
+    setIsOpen(false);
+    setSearch("");
+  }
+
+  return (
+    <div
+      className={styles.searchableField}
+      ref={fieldRef}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && isOpen) close();
+      }}
+    >
+      <span className={styles.searchableLabel} id={`${fieldId}-label`}>
+        {label}
+        {required ? " *" : ""}
+      </span>
+      <div className={styles.searchableControl}>
+        <button
+          type="button"
+          className={styles.searchableTrigger}
+          aria-labelledby={`${fieldId}-label ${fieldId}-value`}
+          aria-haspopup="listbox"
+          aria-expanded={isOpen}
+          aria-controls={`${fieldId}-options`}
+          aria-required={required}
+          aria-invalid={Boolean(error)}
+          aria-describedby={error ? `${fieldId}-error` : undefined}
+          data-testid={`${testId}-trigger`}
+          data-selected-value={value}
+          onClick={() => {
+            if (isOpen) {
+              close();
+            } else {
+              setSearch("");
+              setIsOpen(true);
+            }
+          }}
+        >
+          <span id={`${fieldId}-value`}>
+            {selected?.label ?? `Select ${label.toLowerCase()}`}
+          </span>
+          <svg aria-hidden="true" viewBox="0 0 20 20">
+            <path d="m5 7 5 5 5-5" />
+          </svg>
+        </button>
+        {error ? (
+          <span
+            className={styles.searchableError}
+            id={`${fieldId}-error`}
+            role="alert"
+          >
+            {error}
+          </span>
+        ) : null}
+        {isOpen ? (
+          <div className={styles.searchablePanel}>
+            <input
+              type="search"
+              className={styles.searchableInput}
+              aria-label={searchLabel}
+              autoComplete="off"
+              autoFocus
+              placeholder={`Search ${label.toLowerCase()}`}
+              data-testid={`${testId}-search`}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            <div
+              className={styles.searchableOptions}
+              id={`${fieldId}-options`}
+              role="listbox"
+              aria-label={`${label} results`}
+            >
+              {matches.length === 0 ? (
+                <p
+                  className={styles.searchableEmpty}
+                  role="status"
+                  data-testid={`${testId}-empty`}
+                >
+                  {emptyMessage}
+                </p>
+              ) : (
+                matches.map((option) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={String(option.id) === value}
+                    className={styles.searchableOption}
+                    data-testid={`${testId}-option-${option.id}`}
+                    key={option.id}
+                    onClick={() => {
+                      onChange(String(option.id));
+                      close();
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export default function AdminSales() {
   const [sales, setSales] = useState<Sale[]>([]);
   const [salesPipeline, setSalesPipeline] = useState<SalesPipeline | null>(null);
@@ -108,6 +269,8 @@ export default function AdminSales() {
   const [saleStatuses, setSaleStatuses] = useState<StatusOption[]>([]);
   const [paymentStatuses, setPaymentStatuses] = useState<StatusOption[]>([]);
   const [form, setForm] = useState<SaleForm>(blankForm);
+  const [leadError, setLeadError] = useState("");
+  const [productError, setProductError] = useState("");
   const [saleDateTime, setSaleDateTime] = useState("");
   const [editingSaleId, setEditingSaleId] = useState<number | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -187,6 +350,24 @@ export default function AdminSales() {
   }, [paymentMethod, paymentStatus, query, saleStatus, sales]);
 
   const paymentMethods = Array.from(new Set(sales.map((sale) => sale.payment_method).filter(Boolean)));
+  const leadOptions = useMemo(
+    () =>
+      leads.map((lead) => ({
+        id: lead.id,
+        label: lead.company || lead.name || `Lead #${lead.id}`,
+        searchText: lead.name ?? "",
+      })),
+    [leads],
+  );
+  const productOptions = useMemo(
+    () =>
+      products.map((product) => ({
+        id: product.id,
+        label: product.label || `Product #${product.id}`,
+        searchText: product.label ?? "",
+      })),
+    [products],
+  );
   const leadNames = useMemo(
     () => new Map(leads.map((lead) => [String(lead.id), lead.name])),
     [leads],
@@ -194,6 +375,8 @@ export default function AdminSales() {
 
   function openCreate() {
     setEditingSaleId(null);
+    setLeadError("");
+    setProductError("");
     setSaleDateTime(getCurrentISTDateTimeLocal());
     setForm({
       ...blankForm,
@@ -217,6 +400,8 @@ export default function AdminSales() {
       ...values
     } = sale;
     setEditingSaleId(sale.sale_id);
+    setLeadError("");
+    setProductError("");
     setSaleDateTime(saleDateTimeForForm(sale));
     setForm(values);
     setNotice("");
@@ -230,6 +415,9 @@ export default function AdminSales() {
   async function saveSale(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError("");
+    setLeadError(form.lead_id ? "" : "Select a lead.");
+    setProductError(form.product_id ? "" : "Select a product.");
+    if (!form.lead_id || !form.product_id) return;
     let selectedCreatedAt: string;
     try {
       selectedCreatedAt = datetimeLocalToUtcIso(saleDateTime);
@@ -462,12 +650,38 @@ export default function AdminSales() {
       </div>
       </>}
 
-      {isFormOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !isSaving) setIsFormOpen(false); }}>
+      {isFormOpen && <div className={`modal-backdrop ${styles.salesFormBackdrop}`} role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !isSaving) setIsFormOpen(false); }}>
         <form className="edit-modal sales-form" onSubmit={saveSale}>
           <div className="modal-heading"><div><p className="eyebrow">Revenue workspace</p><h2>{editingSaleId ? "Edit sale" : "Add sale"}</h2></div></div>
           <div className="edit-grid">
-            <label>Lead<select value={form.lead_id} onChange={(event) => updateField("lead_id", event.target.value)} required><option value="">Select a lead</option>{leads.map((lead) => <option key={lead.id} value={String(lead.id)}>{lead.company || lead.name || `Lead #${lead.id}`}</option>)}</select></label>
-            <label>Product<select value={form.product_id} onChange={(event) => updateField("product_id", event.target.value)} required><option value="">Select a product</option>{products.map((product) => <option key={product.id} value={String(product.id)}>{product.label || `Product #${product.id}`}</option>)}</select></label>
+            <SearchableSaleField
+              label="Lead"
+              searchLabel="Search leads by name"
+              emptyMessage="No leads match that name."
+              testId="sales-lead"
+              options={leadOptions}
+              value={form.lead_id}
+              onChange={(value) => {
+                updateField("lead_id", value);
+                setLeadError("");
+              }}
+              required
+              error={leadError}
+            />
+            <SearchableSaleField
+              label="Product"
+              searchLabel="Search products by name"
+              emptyMessage="No products match that name."
+              testId="sales-product"
+              options={productOptions}
+              value={form.product_id}
+              onChange={(value) => {
+                updateField("product_id", value);
+                setProductError("");
+              }}
+              required
+              error={productError}
+            />
             <label>Sale Price<input type="number" min="0" step="0.01" value={form.sale_price} onChange={(event) => updateField("sale_price", event.target.value)} required /></label>
             <label>Sale Date &amp; Time<input type="datetime-local" value={saleDateTime} onChange={(event) => setSaleDateTime(event.target.value)} required /></label>
             <label>Paid<input type="number" min="0" step="0.01" value={form.sale_paid} onChange={(event) => updateField("sale_paid", event.target.value)} /></label>

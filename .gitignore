@@ -32,3 +32,13 @@ Thumbs.db
 *.tsbuildinfo
 output.txt
 *.bak
+
+/ Local client credential documents
+/CLIENT_CREDENTIALS_AND_REQUIREMENTS.md
+/CLIENT_INTEGRATION_SETUP_AUDIT.md
+
+# Local backups and deployment staging
+/backups/
+/.deployment-stage/
+/deployment-stage-20261126-search-security/
+/logs/

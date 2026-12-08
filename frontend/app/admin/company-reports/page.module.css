@@ -78,7 +78,115 @@
   width: 10%;
 }
 
+.periodSelector {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.periodSelector label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+
+.periodSelector input {
+  accent-color: #2563eb;
+}
+
+.summaryGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.summaryGrid article {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.8rem;
+  background: #f8fafc;
+}
+
+.summaryGrid article span {
+  color: #64748b;
+  font-size: 0.85rem;
+}
+
+.summaryGrid article strong {
+  color: #0f172a;
+  overflow-wrap: anywhere;
+}
+
+.reportNote {
+  margin: 0.8rem 0 1.2rem;
+  color: #64748b;
+  font-size: 0.85rem;
+}
+
+.monthBreakdown {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 1.5rem;
+}
+
+.monthBreakdown h3 {
+  margin: 0 0 0.4rem;
+}
+
+.monthCard {
+  padding: 0.85rem 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.75rem;
+}
+
+.monthHeading {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.monthHeading span {
+  font-weight: 600;
+}
+
+.revenueBar {
+  height: 0.4rem;
+  margin-top: 0.7rem;
+  overflow: hidden;
+  border-radius: 99px;
+  background: #e2e8f0;
+}
+
+.revenueBar span {
+  display: block;
+  height: 100%;
+  min-width: 0.2rem;
+  border-radius: inherit;
+  background: #2563eb;
+}
+
+.monthCard p {
+  margin: 0.65rem 0 0;
+  color: #475569;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
 @media (max-width: 760px) {
+  .periodSelector {
+    width: 100%;
+  }
+
   .tableWrap.tableWrap {
     overflow-x: auto;
   }

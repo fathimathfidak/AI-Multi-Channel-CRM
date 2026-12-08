@@ -117,6 +117,17 @@ async function installApi(page: Page) {
   return { createRequests, sales };
 }
 
+async function selectSearchableSaleOption(
+  page: Page,
+  field: "sales-lead" | "sales-product",
+  search: string,
+  optionId: number,
+) {
+  await page.getByTestId(`${field}-trigger`).click();
+  await page.getByTestId(`${field}-search`).fill(search);
+  await page.getByTestId(`${field}-option-${optionId}`).click();
+}
+
 for (const timezoneId of ["Asia/Kolkata", "UTC", "America/Los_Angeles"]) {
   test.describe(`Admin sale date-time in ${timezoneId}`, () => {
     test.use({ timezoneId });
@@ -134,8 +145,8 @@ for (const timezoneId of ["Asia/Kolkata", "UTC", "America/Los_Angeles"]) {
       const form = page.locator("form.sales-form");
       const saleDateInput = page.getByLabel("Sale Date & Time");
       await expect(saleDateInput).toHaveValue("2026-11-30T13:34");
-      await form.getByLabel("Lead").selectOption("42");
-      await form.getByLabel("Product").selectOption("14");
+      await selectSearchableSaleOption(page, "sales-lead", "Jamie", 42);
+      await selectSearchableSaleOption(page, "sales-product", "Desk", 14);
       await form.getByLabel("Sale Price").fill("125");
       await form.getByLabel("Sale Status").selectOption("2");
       await form.getByLabel("Payment Status").selectOption("3");
@@ -152,8 +163,8 @@ for (const timezoneId of ["Asia/Kolkata", "UTC", "America/Los_Angeles"]) {
 
       await page.getByRole("button", { name: "+ Add Sale" }).click();
       const pastForm = page.locator("form.sales-form");
-      await pastForm.getByLabel("Lead").selectOption("42");
-      await pastForm.getByLabel("Product").selectOption("14");
+      await selectSearchableSaleOption(page, "sales-lead", "Jamie", 42);
+      await selectSearchableSaleOption(page, "sales-product", "Desk", 14);
       await pastForm.getByLabel("Sale Price").fill("250");
       await pastForm.getByLabel("Sale Status").selectOption("2");
       await pastForm.getByLabel("Payment Status").selectOption("3");

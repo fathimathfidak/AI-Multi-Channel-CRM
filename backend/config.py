@@ -41,6 +41,11 @@ def cors_origins() -> list[str]:
     return [origin.strip() for origin in value.split(",") if origin.strip()]
 
 
+def cors_origin_regex() -> str:
+    """Allow Flutter web development servers on loopback with any port."""
+    return r"^http://(?:localhost|127\.0\.0\.1):[0-9]+$"
+
+
 def whatsapp_initial_auto_reply_enabled() -> bool:
     """Return whether the initial WhatsApp automatic reply is explicitly enabled."""
     value = os.getenv("WHATSAPP_INITIAL_AUTO_REPLY_ENABLED", "false")

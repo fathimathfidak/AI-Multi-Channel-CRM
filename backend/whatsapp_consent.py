@@ -286,6 +286,29 @@ def _lookup_active_campaign(
     ).mappings().first()
 
 
+@router.get("/campaigns")
+def list_consent_campaigns(
+    user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    """List consent campaigns for authenticated administrators."""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                SELECT campaign_id, campaign_key, purpose,
+                       business_display_name, status, message_types,
+                       frequency_description, withdrawal_instructions,
+                       business_identity_reviewed_at,
+                       required_materials_reviewed_at,
+                       campaign_approved_at, created_at, updated_at
+                FROM public.whatsapp_consent_campaigns
+                ORDER BY created_at DESC, campaign_id DESC
+                """
+            )
+        ).mappings().all()
+    return {"campaigns": [dict(row) for row in rows], "total": len(rows)}
+
+
 @router.post("/campaigns", status_code=201)
 def create_consent_campaign(
     request: CreateCampaignRequest,

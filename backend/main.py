@@ -17,7 +17,7 @@ from backend.auth import (
     public_user,
     SALES_PERSON_USER_TYPE_ID,
 )
-from backend.config import cors_origins
+from backend.config import cors_origin_regex, cors_origins
 from backend.database import engine, users_table
 from backend.leads import router as leads_router
 from backend.products import (
@@ -75,6 +75,7 @@ app.add_middleware(FacebookOAuthCallbackRedactionMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins(),
+    allow_origin_regex=cors_origin_regex(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -1,13 +1,20 @@
 """Administrator-only company reporting routes."""
 
 from datetime import datetime, time, timezone
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 
 from backend.auth import admin_user
-from backend.date_time import IST, attach_timestamp_metadata
+from backend.date_time import (
+    IST,
+    attach_timestamp_metadata,
+    normalize_datetime_input,
+    timestamp_calendar_date_sql,
+    timestamp_range_sql,
+)
 from backend.database import engine
 
 
@@ -106,3 +113,127 @@ def monthly_sales_report(
             sale[field] = "" if value is None else str(value)
         sales.append(sale)
     return {"sales": sales}
+
+
+@router.get("/yearly-sales")
+def yearly_sales_report(
+    year: int = Query(ge=1, le=9998),
+    _user: dict[str, Any] = Depends(admin_user),
+) -> dict[str, Any]:
+    start_date = datetime(year, 1, 1)
+    end_date = datetime(year + 1, 1, 1)
+    standardized_start = normalize_datetime_input(start_date).timestamp()
+    standardized_end = normalize_datetime_input(end_date).timestamp()
+    calendar_date = timestamp_calendar_date_sql(
+        "public.sales",
+        "s.sale_id",
+        "s.created_at",
+        "created_at",
+    )
+    date_range = timestamp_range_sql(
+        "public.sales",
+        "s.sale_id",
+        "s.created_at",
+        "created_at",
+    )
+    statement = text(
+        f"""
+        WITH filtered_sales AS (
+            SELECT s.sale_id, s.sale_status, s.sale_price, s.sale_paid, s.sale_due,
+                   ps."values" AS payment_status,
+                   {calendar_date} AS sale_date
+            FROM public.sales AS s
+            LEFT JOIN public.payment_status AS ps
+                ON ps.id = s.payment_status
+            WHERE {date_range}
+        ),
+        months AS (
+            SELECT generate_series(1, 12) AS month_number
+        )
+        SELECT months.month_number,
+               COUNT(filtered_sales.sale_id) AS sales_count,
+               COUNT(filtered_sales.sale_id)
+                   FILTER (WHERE filtered_sales.sale_status = 1) AS draft_sales,
+               COUNT(filtered_sales.sale_id)
+                   FILTER (WHERE filtered_sales.sale_status = 2) AS confirmed_sales,
+               COUNT(filtered_sales.sale_id)
+                   FILTER (WHERE filtered_sales.sale_status = 3) AS completed_sales,
+               COUNT(filtered_sales.sale_id)
+                   FILTER (WHERE filtered_sales.sale_status = 4) AS cancelled_sales,
+               COUNT(filtered_sales.sale_id)
+                   FILTER (WHERE LOWER(filtered_sales.payment_status) = 'paid')
+                   AS paid_sales,
+               COALESCE(SUM(filtered_sales.sale_price), 0) AS total_revenue,
+               COALESCE(SUM(filtered_sales.sale_paid), 0) AS paid_amount,
+               COALESCE(
+                   SUM(COALESCE(
+                       filtered_sales.sale_due,
+                       filtered_sales.sale_price
+                           - COALESCE(filtered_sales.sale_paid, 0)
+                   )),
+                   0
+               ) AS outstanding_amount
+        FROM months
+        LEFT JOIN filtered_sales
+            ON EXTRACT(MONTH FROM filtered_sales.sale_date) = months.month_number
+        GROUP BY months.month_number
+        ORDER BY months.month_number
+        """
+    )
+    with engine.connect() as connection:
+        rows = connection.execute(
+            statement,
+            {
+                "start_date": start_date,
+                "end_date": end_date,
+                "standardized_start_epoch": standardized_start,
+                "standardized_end_epoch": standardized_end,
+            },
+        ).mappings().all()
+
+    amount_fields = ("total_revenue", "paid_amount", "outstanding_amount")
+    count_fields = (
+        "sales_count",
+        "draft_sales",
+        "confirmed_sales",
+        "completed_sales",
+        "cancelled_sales",
+        "paid_sales",
+    )
+    monthly_breakdown = []
+    for row in rows:
+        month = {"month": int(row["month_number"])}
+        month.update(
+            {
+                field: int(row[field] or 0)
+                for field in count_fields
+            }
+        )
+        month.update(
+            {
+                field: str(row[field] or 0)
+                for field in amount_fields
+            }
+        )
+        monthly_breakdown.append(month)
+
+    summary = {
+        field: sum(month[field] for month in monthly_breakdown)
+        for field in count_fields
+    }
+    summary.update(
+        {
+            field: str(
+                sum(
+                    (Decimal(month[field]) for month in monthly_breakdown),
+                    Decimal("0"),
+                )
+            )
+            for field in amount_fields
+        }
+    )
+    return {
+        "year": year,
+        "summary": summary,
+        "monthly_breakdown": monthly_breakdown,
+    }

@@ -1,0 +1,162 @@
+{
+  "model_version": "synthetic-v1.0.0",
+  "disclaimer": "This is a provisional ML-based lead-priority/interest score. The records and HOT/WARM/COLD labels are fictional and generated from documented rules. Metrics measure agreement with those synthetic rules, not real-world purchase prediction accuracy or a probability of purchase.",
+  "dataset": {
+    "path": "synthetic_lead_snapshots.csv",
+    "record_count": 5000,
+    "unique_fictional_lead_associations": 5000,
+    "feature_columns": [
+      "lead_age_days",
+      "source_channel_at_score",
+      "product_interest",
+      "enquiry_type",
+      "price_enquiry",
+      "discount_enquiry",
+      "test_drive_interest",
+      "verified_whatsapp_inbound_count_30d",
+      "verified_whatsapp_inbound_recency_days_90d",
+      "response_frequency_30d",
+      "response_time_hours",
+      "interaction_channel",
+      "whatsapp_coverage_status",
+      "total_followups",
+      "completed_followups",
+      "pending_followups",
+      "days_since_last_followup",
+      "days_until_next_followup"
+    ],
+    "post_score_outcome_columns_excluded_from_features": [
+      "sale_status",
+      "completion_date",
+      "sale_amount",
+      "product_sold",
+      "sale_lead_association_id",
+      "completed_sale_within_90d"
+    ],
+    "target_column": "priority_label",
+    "class_counts": {
+      "COLD": 1858,
+      "WARM": 2794,
+      "HOT": 348
+    }
+  },
+  "evaluation": {
+    "split": "80% stratified training / 20% holdout test",
+    "random_seed": 20261203,
+    "training_selection": "5-fold stratified cross-validation macro F1",
+    "selected_by": "highest mean training-fold macro F1",
+    "test_snapshot_count": 1000,
+    "preprocessing": "Imputation, unknown-category handling, one-hot encoding, and scaling are inside each pipeline and fitted only on its training partition. Numeric missingness indicators are kept.",
+    "target_leakage_prevention": "Sales status, completion date, sale amount, product sold, sale association, snapshot ID, and lead association are not model features. Labels use only pre-score synthetic features.",
+    "selected_pipeline_refit": "After model selection, the selected pipeline is refit on all synthetic snapshots for provisional application scoring."
+  },
+  "synthetic_label_rules": {
+    "hot": "Noisy intent score >= 6.7",
+    "warm": "Noisy intent score >= 3.4 and < 6.7",
+    "cold": "Noisy intent score < 3.4",
+    "noise": "Gaussian score noise plus a 3% adjacent-class flip",
+    "outcomes_used_for_labels": false
+  },
+  "models": {
+    "logistic_regression": {
+      "test_accuracy": 0.69,
+      "test_macro_f1": 0.6418837273310564,
+      "test_weighted_f1": 0.6962053150820077,
+      "per_class": {
+        "COLD": {
+          "precision": 0.6959459459459459,
+          "recall": 0.8306451612903226,
+          "f1": 0.7573529411764706,
+          "support": 372
+        },
+        "WARM": {
+          "precision": 0.8227848101265823,
+          "recall": 0.5813953488372093,
+          "f1": 0.6813417190775681,
+          "support": 559
+        },
+        "HOT": {
+          "precision": 0.34782608695652173,
+          "recall": 0.8115942028985508,
+          "f1": 0.48695652173913045,
+          "support": 69
+        }
+      },
+      "confusion_matrix_labels": [
+        "COLD",
+        "WARM",
+        "HOT"
+      ],
+      "confusion_matrix": [
+        [
+          309,
+          60,
+          3
+        ],
+        [
+          132,
+          325,
+          102
+        ],
+        [
+          3,
+          10,
+          56
+        ]
+      ],
+      "training_cv_macro_f1_mean": 0.647623672505797,
+      "training_cv_macro_f1_std": 0.015689689574046116
+    },
+    "random_forest": {
+      "test_accuracy": 0.722,
+      "test_macro_f1": 0.6770742828856674,
+      "test_weighted_f1": 0.7238127628604623,
+      "per_class": {
+        "COLD": {
+          "precision": 0.6930455635491607,
+          "recall": 0.7768817204301075,
+          "f1": 0.7325728770595691,
+          "support": 372
+        },
+        "WARM": {
+          "precision": 0.7858585858585858,
+          "recall": 0.6958855098389982,
+          "f1": 0.7381404174573055,
+          "support": 559
+        },
+        "HOT": {
+          "precision": 0.5,
+          "recall": 0.6376811594202898,
+          "f1": 0.5605095541401274,
+          "support": 69
+        }
+      },
+      "confusion_matrix_labels": [
+        "COLD",
+        "WARM",
+        "HOT"
+      ],
+      "confusion_matrix": [
+        [
+          289,
+          83,
+          0
+        ],
+        [
+          126,
+          389,
+          44
+        ],
+        [
+          2,
+          23,
+          44
+        ]
+      ],
+      "training_cv_macro_f1_mean": 0.6794531251994376,
+      "training_cv_macro_f1_std": 0.023579797479462056
+    }
+  },
+  "selected_model": "random_forest",
+  "score_definition": "Rounded expected priority points from class probabilities using COLD=15, WARM=55, HOT=90; this is not a purchase probability."
+}

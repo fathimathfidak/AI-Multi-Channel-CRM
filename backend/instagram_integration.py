@@ -536,7 +536,7 @@ def subscribe_instagram_comments(
     social_account_id: int,
     user: dict[str, Any] = Depends(admin_user),
 ) -> dict[str, Any]:
-    """Explicitly subscribe an Instagram account to comment webhooks."""
+    """Subscribe an Instagram account to comment webhooks."""
     with engine.connect() as connection:
         account = _get_account(
             connection, social_account_id, user["user_id"]
@@ -581,7 +581,9 @@ def subscribe_instagram_comments(
     except requests.RequestException as error:
         raise HTTPException(
             status_code=502,
-            detail="Unable to contact Meta to subscribe Instagram comments",
+            detail=(
+                "Unable to contact Meta to subscribe Instagram comments"
+            ),
         ) from error
     except RuntimeError as error:
         raise HTTPException(
