@@ -17,6 +17,7 @@ node_modules/
 dist/
 build/
 uploads/products/
+backend_data/call_recordings/
 
 # Local databases / backups
 *.db

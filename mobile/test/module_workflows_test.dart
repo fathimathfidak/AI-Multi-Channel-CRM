@@ -1067,6 +1067,7 @@ void main() {
         const MaterialApp(home: Scaffold(body: LeadsScreen(role: 3))),
       );
       await tester.pumpAndSettle();
+      expect(find.text('51 matching leads'), findsOneWidget);
       await tester.tap(find.text('Filters'));
       await tester.pumpAndSettle();
       await tester.tap(find.byType(DropdownButtonFormField<String>).first);
@@ -1079,6 +1080,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(leadQueries.last['search'], 'lead@example.com');
       expect(leadQueries.last['market_source_id'], '4');
+      expect(find.text('51 matching leads'), findsOneWidget);
 
       await tester.drag(find.byType(ListView), const Offset(0, -900));
       await tester.pumpAndSettle();

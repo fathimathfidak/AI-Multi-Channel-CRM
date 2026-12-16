@@ -281,32 +281,44 @@
 
 .actions {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
+  flex-direction: row;
+  align-items: center;
   justify-content: center;
-  gap: 0.45rem;
+  gap: 0.25rem;
+  white-space: nowrap;
 }
 
 .rowActions {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
+  gap: 0.25rem;
 }
 
 .publishButton {
-  width: 100%;
-  min-height: 2.15rem;
-  padding: 0.45rem 0.5rem;
+  display: inline-flex;
+  width: auto;
+  min-height: 2rem;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  padding: 0.35rem 0.4rem;
   border: 1px solid #1877f2;
   border-radius: 6px;
   background: #1877f2;
   color: #fff;
   font: inherit;
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   font-weight: 650;
   line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.publishButton svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex-shrink: 0;
 }
 
 .publishButton:hover:not(:disabled) {

@@ -3,12 +3,15 @@
 import json
 import os
 import re
+from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
 
 
 load_dotenv()
+
+_LAN_FRONTEND_ORIGIN = "http://192.168.7.79:3000"
 
 
 def database_url() -> str:
@@ -32,13 +35,44 @@ def database_url() -> str:
     ).render_as_string(hide_password=False)
 
 
+def call_recordings_storage_dir() -> Path:
+    """Return a private, non-static directory for uploaded call audio."""
+    configured = os.getenv("CALL_RECORDINGS_STORAGE_DIR")
+    if configured and configured.strip():
+        return Path(configured).expanduser().resolve()
+    return (
+        Path(__file__).resolve().parents[1]
+        / "backend_data"
+        / "call_recordings"
+    )
+
+
+def call_recordings_max_size_bytes() -> int:
+    """Return the maximum accepted recording size (default 100 MiB)."""
+    raw_value = os.getenv("CALL_RECORDINGS_MAX_SIZE_BYTES", str(100 * 1024 * 1024))
+    try:
+        value = int(raw_value)
+    except ValueError as error:
+        raise RuntimeError(
+            "CALL_RECORDINGS_MAX_SIZE_BYTES must be a positive integer"
+        ) from error
+    if value <= 0 or value > 1024 * 1024 * 1024:
+        raise RuntimeError(
+            "CALL_RECORDINGS_MAX_SIZE_BYTES must be between 1 byte and 1 GiB"
+        )
+    return value
+
+
 def cors_origins() -> list[str]:
     """Return configured browser origins for the frontend."""
     value = os.getenv(
         "BACKEND_CORS_ORIGINS",
         "http://localhost:3000,http://localhost:3001",
     )
-    return [origin.strip() for origin in value.split(",") if origin.strip()]
+    origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+    if _LAN_FRONTEND_ORIGIN not in origins:
+        origins.append(_LAN_FRONTEND_ORIGIN)
+    return origins
 
 
 def cors_origin_regex() -> str:

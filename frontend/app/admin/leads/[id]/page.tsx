@@ -10,6 +10,7 @@ import {
   TimestampMetadata,
   toISTDateTimeLocal,
 } from "../../../../lib/dateTime";
+import CallLeadAction from "../../../components/CallLeadAction";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 
@@ -368,7 +369,10 @@ export default function AdminLeadDetails() {
       <button className="lead-detail-back" type="button" onClick={() => router.push("/admin/leads")}>← Back to Leads</button>
       <header className="lead-detail-header">
         <p className="lead-detail-kicker">Lead Details</p>
-        <h1>{lead.name || "Unnamed lead"}</h1>
+        <div className="lead-detail-title">
+          <h1>{lead.name || "Unnamed lead"}</h1>
+          <CallLeadAction phone={lead.phone} leadName={lead.name} />
+        </div>
       </header>
       <div className="lead-detail-tabs" role="tablist" aria-label="Lead details">
         {["summary", "follow-ups", "settings"].map((item) => (

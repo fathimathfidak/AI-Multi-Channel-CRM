@@ -174,6 +174,31 @@ void main() {
       expect(find.text('More'), findsNothing);
       expect(find.text('Leads'), findsOneWidget);
       expect(find.text('Tasks'), findsOneWidget);
+      expect(find.text('Do It Later'), findsOneWidget);
+      await tester.tap(find.text('Do It Later'));
+      await tester.pumpAndSettle();
+
+      final leadsDestination = find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Leads'),
+      );
+      await tester.tap(leadsDestination);
+      await tester.pumpAndSettle();
+      expect(find.text('Do It Later'), findsOneWidget);
+      await tester.tap(find.text('Do It Later'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Home'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(leadsDestination);
+      await tester.pumpAndSettle();
+      expect(find.text('Do It Later'), findsOneWidget);
+      await tester.tap(find.text('Do It Later'));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byTooltip('Open navigation menu'));
       await tester.pumpAndSettle();
@@ -182,6 +207,13 @@ void main() {
       expect(
         find.descendant(of: drawer, matching: find.text('DASHBOARD')),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: drawer,
+          matching: find.text('Recording access test'),
+        ),
+        findsNothing,
       );
       expect(
         find.descendant(of: drawer, matching: find.text('Dashboard')),
@@ -234,12 +266,20 @@ void main() {
       );
       expect(find.textContaining('Good '), findsOneWidget);
 
-      await tester.tap(find.text('Leads').last);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Leads'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(
         tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
         1,
       );
+      expect(find.text('Do It Later'), findsOneWidget);
+      await tester.tap(find.text('Do It Later'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Tasks').last);
       await tester.pumpAndSettle();
       expect(

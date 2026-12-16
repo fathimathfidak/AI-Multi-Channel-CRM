@@ -268,6 +268,144 @@ class CrmApi {
     return _asMap(_decode(response));
   }
 
+  static Future<Map<String, dynamic>> uploadFile(
+    String path, {
+    required Map<String, String> fields,
+    required String fileField,
+    required String filePath,
+    required String fileName,
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final file = File(filePath);
+    if (!await file.exists()) {
+      throw const ApiException(
+        'The selected recording is no longer available on this device.',
+        kind: ApiFailureType.request,
+      );
+    }
+    final length = await file.length();
+    if (length <= 0) {
+      throw const ApiException(
+        'The selected recording is empty.',
+        kind: ApiFailureType.request,
+      );
+    }
+    final request = http.MultipartRequest('POST', Uri.parse('$baseUrl$path'));
+    request.headers.addAll(await _headers());
+    request.fields.addAll(fields);
+    var sentBytes = 0;
+    final progressStream = file.openRead().transform(
+      StreamTransformer<List<int>, List<int>>.fromHandlers(
+        handleData: (chunk, sink) {
+          sentBytes += chunk.length;
+          onProgress?.call(sentBytes, length);
+          sink.add(chunk);
+        },
+      ),
+    );
+    request.files.add(
+      http.MultipartFile(fileField, progressStream, length, filename: fileName),
+    );
+
+    try {
+      final streamed = await request.send();
+      final response = await http.Response.fromStream(streamed);
+      return _asMap(_decode(response));
+    } on http.ClientException catch (error) {
+      throw ApiException(
+        'The recording could not be uploaded. Check your connection and try '
+        'again.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    } on SocketException catch (error) {
+      throw ApiException(
+        'The recording could not be uploaded. Check your connection and try '
+        'again.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    } on TimeoutException catch (error) {
+      throw ApiException(
+        'The recording upload timed out. You can retry it later.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    }
+  }
+
+  static Future<void> downloadFileToPath(
+    String path, {
+    required String filePath,
+    void Function(int receivedBytes, int? totalBytes)? onProgress,
+  }) async {
+    final client = http.Client();
+    final target = File(filePath);
+    IOSink? sink;
+    try {
+      final request = http.Request('GET', Uri.parse('$baseUrl$path'))
+        ..headers.addAll(await _headers());
+      final response = await client.send(request);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        _throwResponse(await http.Response.fromStream(response));
+      }
+      final totalBytes = int.tryParse(response.headers['content-length'] ?? '');
+      var receivedBytes = 0;
+      sink = target.openWrite();
+      onProgress?.call(0, totalBytes);
+      await for (final chunk in response.stream) {
+        receivedBytes += chunk.length;
+        sink.add(chunk);
+        onProgress?.call(receivedBytes, totalBytes);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+    } on ApiException {
+      await sink?.close();
+      await _deletePartialDownload(target);
+      rethrow;
+    } on http.ClientException catch (error) {
+      await sink?.close();
+      await _deletePartialDownload(target);
+      throw ApiException(
+        'The recording could not be downloaded. Check your connection and '
+        'try again.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    } on SocketException catch (error) {
+      await sink?.close();
+      await _deletePartialDownload(target);
+      throw ApiException(
+        'The recording could not be downloaded. Check your connection and '
+        'try again.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    } on TimeoutException catch (error) {
+      await sink?.close();
+      await _deletePartialDownload(target);
+      throw ApiException(
+        'The recording download timed out. Please try again.',
+        kind: ApiFailureType.network,
+        cause: error,
+      );
+    } catch (error) {
+      await sink?.close();
+      await _deletePartialDownload(target);
+      rethrow;
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<void> _deletePartialDownload(File file) async {
+    if (await file.exists()) await file.delete();
+  }
+
+  static Future<Map<String, String>> authenticatedHeaders() => _headers();
+
   static Future<void> delete(String path) async {
     final response = await http.delete(
       Uri.parse('$baseUrl$path'),

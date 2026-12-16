@@ -6661,6 +6661,51 @@ svg.w-6, .w-6 {
   font-size: clamp(1.55rem, 3vw, 2.25rem);
 }
 
+.lead-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  min-width: 0;
+}
+
+.lead-detail-title h1 {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lead-detail-call {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  border: 1px solid #c8dfd0;
+  border-radius: 50%;
+  background: #eaf4ed;
+  color: #25684b;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.lead-detail-call:hover:not(:disabled) {
+  transform: translateY(-1px);
+  background: #dceee2;
+}
+
+.lead-detail-call:focus-visible {
+  outline: 3px solid rgba(37, 104, 75, 0.35);
+  outline-offset: 3px;
+}
+
+.lead-detail-call:disabled {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
 .lead-detail-kicker {
   margin: 0;
   color: #75847b;

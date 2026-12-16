@@ -1,11 +1,19 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import 'admin_dashboard.dart';
 import 'api.dart';
+import 'call_session_client.dart';
+import 'call_sessions.dart';
 import 'module_workflows.dart';
+import 'recording_access_client.dart';
+import 'recording_access_diagnostic_screen.dart';
+import 'recording_associations.dart';
+import 'recording_playback.dart';
+import 'recording_uploads.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
@@ -461,9 +469,10 @@ class _RecordCard extends StatelessWidget {
 }
 
 class LeadsScreen extends StatefulWidget {
-  const LeadsScreen({required this.role, super.key});
+  const LeadsScreen({required this.role, this.userId = 0, super.key});
 
   final int role;
+  final int userId;
 
   @override
   State<LeadsScreen> createState() => _LeadsScreenState();
@@ -474,6 +483,7 @@ class _LeadsScreenState extends State<LeadsScreen> {
   late Future<JsonMap> _future;
   Timer? _searchDebounce;
   String _term = '';
+  bool _searchPending = false;
   int _page = 1;
   int _pageRecordCount = 0;
   String _marketSourceId = '';
@@ -510,11 +520,16 @@ class _LeadsScreenState extends State<LeadsScreen> {
   void _searchChanged() {
     final term = _search.text.trim();
     _searchDebounce?.cancel();
-    if (term == _term) return;
+    if (term == _term) {
+      if (_searchPending) setState(() => _searchPending = false);
+      return;
+    }
+    if (!_searchPending) setState(() => _searchPending = true);
     _searchDebounce = Timer(const Duration(milliseconds: 300), () {
       if (!mounted || term == _term) return;
       setState(() {
         _term = term;
+        _searchPending = false;
         _page = 1;
         _future = _load();
       });
@@ -621,6 +636,7 @@ class _LeadsScreenState extends State<LeadsScreen> {
   void _clearFilters() {
     _searchDebounce?.cancel();
     _term = '';
+    _searchPending = false;
     _search.clear();
     _updateFilters(() {
       _marketSourceId = '';
@@ -914,6 +930,7 @@ class _LeadsScreenState extends State<LeadsScreen> {
         builder: (_) => LeadDetailScreen(
           leadId: id.toInt(),
           role: widget.role,
+          userId: widget.userId,
           title: _text(lead['name'], fallback: 'Lead #$id'),
           initialTab: openSettings ? 2 : 0,
           initialLead: lead,
@@ -988,7 +1005,7 @@ class _LeadsScreenState extends State<LeadsScreen> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
           child: Row(
             children: [
               Expanded(
@@ -1014,6 +1031,40 @@ class _LeadsScreenState extends State<LeadsScreen> {
                   icon: const Icon(Icons.add),
                 ),
               ],
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+          child: Row(
+            children: [
+              Text(
+                'Leads',
+                style: Theme.of(
+                  context,
+                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const Spacer(),
+              FutureBuilder<JsonMap>(
+                future: _future,
+                builder: (context, snapshot) {
+                  final totalCount = _intValue(snapshot.data?['total_count']);
+                  final label =
+                      _searchPending ||
+                          snapshot.connectionState != ConnectionState.done
+                      ? 'Updating count…'
+                      : snapshot.hasError || totalCount == null
+                      ? 'Count unavailable'
+                      : '$totalCount matching '
+                            '${totalCount == 1 ? 'lead' : 'leads'}';
+                  return Text(
+                    label,
+                    key: const ValueKey('matching-lead-count'),
+                    style: Theme.of(context).textTheme.bodySmall,
+                    textAlign: TextAlign.end,
+                  );
+                },
+              ),
             ],
           ),
         ),
@@ -1438,6 +1489,7 @@ class LeadDetailScreen extends StatefulWidget {
   const LeadDetailScreen({
     required this.leadId,
     required this.role,
+    this.userId = 0,
     required this.title,
     this.initialTab = 0,
     this.initialLead,
@@ -1446,6 +1498,7 @@ class LeadDetailScreen extends StatefulWidget {
 
   final int leadId;
   final int role;
+  final int userId;
   final String title;
   final int initialTab;
   final JsonMap? initialLead;
@@ -1454,11 +1507,40 @@ class LeadDetailScreen extends StatefulWidget {
   State<LeadDetailScreen> createState() => _LeadDetailScreenState();
 }
 
-class _LeadDetailScreenState extends State<LeadDetailScreen> {
+class _LeadDetailScreenState extends State<LeadDetailScreen>
+    with WidgetsBindingObserver {
   late Future<JsonMap> _future;
   late Future<JsonMap> _optionsFuture;
+  final _callSessionClient = const CallSessionClient();
+  late final CallSessionManager _callSessions = CallSessionManager(
+    store: SecureCallSessionStore(),
+    platform: _callSessionClient,
+  );
+  late final RecordingAssociationManager _recordingAssociations =
+      RecordingAssociationManager(
+        store: SecureRecordingAssociationStore(),
+        scanner: const RecordingAccessClient(),
+        folderSelection: SecureRecordingFolderSelection(),
+      );
+  late final CallRecordingApi _callRecordingApi = const CallRecordingApi();
+  late final RecordingUploadManager _recordingUploads = RecordingUploadManager(
+    associations: _recordingAssociations,
+    folderSelection: _recordingAssociations.folderSelection,
+    transferClient: _callRecordingApi.transferClient,
+    backend: const ApiCallRecordingBackend(),
+  );
+  final List<JsonMap> _remoteCallRecordings = [];
+  final Set<String> _downloadingRecordings = {};
+  final Map<String, RecordingUploadProgress> _downloadProgress = {};
+  String? _remoteRecordingError;
+  bool _loadingRemoteRecordings = false;
   String? _editedMessage;
+  String? _callSessionError;
+  String? _recordingError;
+  Timer? _recordingRetryTimer;
+  int _recordingRetryCount = 0;
   bool _savingFollowup = false;
+  bool _startingCall = false;
 
   String get _base => widget.role == 1
       ? '/admin/leads/${widget.leadId}'
@@ -1472,6 +1554,261 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
     super.initState();
     _future = _load();
     _optionsFuture = _loadOptions();
+    _callSessions.addListener(_onCallSessionsChanged);
+    _recordingAssociations.addListener(_onRecordingAssociationsChanged);
+    _recordingUploads.addListener(_onRecordingUploadsChanged);
+    WidgetsBinding.instance.addObserver(this);
+    if (widget.role == 3 && defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_initializeCallSessions());
+    } else if (widget.role == 1) {
+      unawaited(_loadRemoteCallRecordings());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _recordingRetryTimer?.cancel();
+    _recordingUploads
+      ..removeListener(_onRecordingUploadsChanged)
+      ..dispose();
+    _callSessions
+      ..removeListener(_onCallSessionsChanged)
+      ..dispose();
+    _recordingAssociations
+      ..removeListener(_onRecordingAssociationsChanged)
+      ..dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        widget.role == 3 &&
+        defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_reconcileCallSessions());
+    } else if (state != AppLifecycleState.resumed) {
+      _recordingRetryTimer?.cancel();
+      _recordingRetryTimer = null;
+    }
+  }
+
+  void _onCallSessionsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onRecordingAssociationsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onRecordingUploadsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadRemoteCallRecordings() async {
+    if (mounted) setState(() => _loadingRemoteRecordings = true);
+    try {
+      final recordings = await _callRecordingApi.listForLead(widget.leadId);
+      if (!mounted) return;
+      setState(() {
+        _remoteCallRecordings
+          ..clear()
+          ..addAll(recordings);
+        _remoteRecordingError = null;
+      });
+    } catch (error) {
+      if (mounted) setState(() => _remoteRecordingError = '$error');
+    } finally {
+      if (mounted) setState(() => _loadingRemoteRecordings = false);
+    }
+  }
+
+  Future<void> _uploadEligibleRecordings() async {
+    try {
+      await _recordingUploads.uploadEligible(_callSessions.sessions);
+      if (mounted) await _loadRemoteCallRecordings();
+    } catch (error) {
+      if (mounted) setState(() => _recordingError = '$error');
+    }
+  }
+
+  void _startRecordingUpload(String recordingId) {
+    unawaited(() async {
+      try {
+        await _recordingUploads.uploadConfirmed(
+          recordingId,
+          _callSessions.sessions,
+        );
+        if (mounted) await _loadRemoteCallRecordings();
+      } catch (error) {
+        if (mounted) setState(() => _recordingError = '$error');
+      }
+    }());
+  }
+
+  void _retryRecordingUpload(String recordingId) {
+    unawaited(() async {
+      try {
+        await _recordingUploads.retryUpload(
+          recordingId,
+          _callSessions.sessions,
+        );
+        if (mounted) await _loadRemoteCallRecordings();
+      } catch (error) {
+        if (mounted) setState(() => _recordingError = '$error');
+      }
+    }());
+  }
+
+  Future<void> _downloadCallRecording(JsonMap recording) async {
+    final id = recording['recording_id'];
+    if (id is! String || !_downloadingRecordings.add(id)) return;
+    setState(() {
+      _downloadProgress[id] = const RecordingUploadProgress(
+        sentBytes: 0,
+        totalBytes: 0,
+      );
+    });
+    try {
+      final result = await _callRecordingApi.downloadAndSave(
+        recording,
+        onProgress: (receivedBytes, totalBytes) {
+          if (!mounted) return;
+          setState(() {
+            _downloadProgress[id] = RecordingUploadProgress(
+              sentBytes: receivedBytes,
+              totalBytes: totalBytes ?? 0,
+            );
+          });
+        },
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            result['saved'] == true
+                ? 'Recording saved to the selected location.'
+                : 'Recording download cancelled.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _showError(context, error);
+    } finally {
+      _downloadingRecordings.remove(id);
+      _downloadProgress.remove(id);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _initializeCallSessions() async {
+    try {
+      await _callSessions.initialize();
+      await _callSessions.onAppResumed();
+      await _recordingAssociations.initialize();
+      await _recordingUploads.initialize();
+      await _loadRemoteCallRecordings();
+      await _refreshRecordingAssociations(scheduleRetries: true);
+    } catch (error) {
+      if (mounted) setState(() => _callSessionError = '$error');
+    }
+  }
+
+  Future<void> _reconcileCallSessions() async {
+    try {
+      await _callSessions.onAppResumed();
+      await _refreshRecordingAssociations(scheduleRetries: true);
+    } catch (error) {
+      if (mounted) setState(() => _callSessionError = '$error');
+    }
+  }
+
+  Future<RecordingScanSummary?> _refreshRecordingAssociations({
+    bool scheduleRetries = false,
+  }) async {
+    try {
+      final result = await _recordingAssociations.scanAndMatch(
+        sessions: _callSessions.sessions,
+      );
+      if (mounted) {
+        setState(() => _recordingError = null);
+      }
+      if (scheduleRetries && result.shouldRetry) {
+        _startRecordingRetries();
+      }
+      unawaited(_uploadEligibleRecordings());
+      return result;
+    } catch (error) {
+      if (mounted) setState(() => _recordingError = '$error');
+      return null;
+    }
+  }
+
+  void _startRecordingRetries() {
+    _recordingRetryTimer?.cancel();
+    _recordingRetryCount = 0;
+    _scheduleRecordingRetry();
+  }
+
+  void _scheduleRecordingRetry() {
+    if (_recordingRetryCount >= 8) return;
+    _recordingRetryTimer = Timer(const Duration(seconds: 15), () async {
+      if (!mounted ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        _recordingRetryTimer = null;
+        return;
+      }
+      _recordingRetryCount++;
+      final result = await _refreshRecordingAssociations();
+      if (result?.shouldRetry == true) {
+        _scheduleRecordingRetry();
+      } else {
+        _recordingRetryTimer = null;
+      }
+    });
+  }
+
+  Future<void> _openRecordingAccessDiagnostic() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RecordingAccessDiagnosticScreen(
+          folderSetup: RecordingFolderSetup(
+            roleId: widget.role,
+            userId: widget.userId,
+          ),
+        ),
+      ),
+    );
+    if (mounted) {
+      await _refreshRecordingAssociations(scheduleRetries: true);
+    }
+  }
+
+  Future<void> _startLeadCall(JsonMap lead) async {
+    if (_startingCall) return;
+    final phone = normalizeDialablePhoneNumber(lead['phone']);
+    if (phone == null) {
+      _showError(context, 'This lead does not have a valid phone number.');
+      return;
+    }
+    setState(() => _startingCall = true);
+    try {
+      final session = await _callSessions.startCall(
+        leadId: widget.leadId,
+        phoneNumber: phone,
+      );
+      if (!mounted) return;
+      final message = session.callStatePermissionGranted
+          ? 'Dialer opened. Place the call manually; call-state tracking is best-effort.'
+          : 'Dialer opened. ${session.stateNote ?? 'Call-state tracking is unavailable, so the session may remain unknown.'}';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } catch (error) {
+      if (mounted) _showError(context, error);
+    } finally {
+      if (mounted) setState(() => _startingCall = false);
+    }
   }
 
   Future<JsonMap> _load() => CrmApi.get('$_base/details');
@@ -1635,7 +1972,50 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
           final controller = DefaultTabController.of(context);
           return Scaffold(
             appBar: AppBar(
-              title: Text(widget.title),
+              title: FutureBuilder<JsonMap>(
+                future: _future,
+                builder: (context, snapshot) {
+                  final rawLead = snapshot.data?['lead'];
+                  final lead = rawLead is Map
+                      ? rawLead.map((key, value) => MapEntry('$key', value))
+                      : widget.initialLead ?? <String, dynamic>{};
+                  final dialablePhone = normalizeDialablePhoneNumber(
+                    lead['phone'],
+                  );
+                  final canShowCallAction =
+                      widget.role == 3 &&
+                      defaultTargetPlatform == TargetPlatform.android;
+                  return Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (canShowCallAction)
+                        IconButton(
+                          tooltip: dialablePhone == null
+                              ? 'Phone number unavailable or invalid'
+                              : 'Call lead',
+                          onPressed: _startingCall || dialablePhone == null
+                              ? null
+                              : () => _startLeadCall(lead),
+                          icon: _startingCall
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.call_outlined),
+                        ),
+                    ],
+                  );
+                },
+              ),
               actions: [
                 IconButton(
                   tooltip: 'Refresh lead',
@@ -1696,7 +2076,7 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
                   controller: controller,
                   children: [
                     _summaryTab(lead, canEdit),
-                    _followupsTab(followups, canEdit),
+                    _followupsTab(followups, canEdit, lead),
                     FutureBuilder<JsonMap>(
                       future: _optionsFuture,
                       builder: (context, optionsSnapshot) {
@@ -1848,7 +2228,12 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
     );
   }
 
-  Widget _followupsTab(List<JsonMap> followups, bool canEdit) {
+  Widget _followupsTab(List<JsonMap> followups, bool canEdit, JsonMap lead) {
+    final phone = normalizeDialablePhoneNumber(lead['phone']);
+    final canCall =
+        widget.role == 3 &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        phone != null;
     return RefreshIndicator(
       onRefresh: _refresh,
       child: ListView(
@@ -1873,7 +2258,45 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
                 ),
             ],
           ),
+          if (widget.role == 3)
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: canCall && !_startingCall
+                    ? () => _startLeadCall(lead)
+                    : null,
+                icon: _startingCall
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.call_outlined),
+                label: const Text('Call Lead'),
+              ),
+            ),
+          if (widget.role == 3 && canCall)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'Android may ask for Phone permission for best-effort call-state '
+                'tracking. It does not read call history or audio, and the '
+                'dialer can still open if you decline.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           const SizedBox(height: 8),
+          if (_callSessionError != null || _callSessions.error != null)
+            _ErrorPanel(
+              message:
+                  _callSessionError ??
+                  _callSessions.error ??
+                  'Call tracking failed.',
+              onRetry: _reconcileCallSessions,
+            ),
+          _callSessionsSection(),
+          if (widget.role == 3) _recordingAssociationsSection(),
+          if (widget.role == 1) _adminRecordingSection(),
           if (followups.isEmpty)
             const _EmptyPanel(
               icon: Icons.event_note_outlined,
@@ -1944,6 +2367,470 @@ class _LeadDetailScreenState extends State<LeadDetailScreen> {
       ),
     );
   }
+
+  Widget _callSessionsSection() {
+    final sessions = _callSessions.sessions
+        .where((session) => session.leadId == widget.leadId)
+        .toList();
+    if (sessions.isEmpty) return const SizedBox.shrink();
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Text(
+                'Call sessions',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            ...sessions.map(
+              (session) => ListTile(
+                leading: const Icon(Icons.call_outlined),
+                title: Text(
+                  '${session.status.name[0].toUpperCase()}'
+                  '${session.status.name.substring(1)}',
+                ),
+                subtitle: Text(
+                  [
+                    '${session.phoneNumber} · '
+                        '${DateFormat('EEE d MMM, h:mm a').format(session.initiatedAt.toLocal())}',
+                    if (session.endedAt != null)
+                      'Ended ${DateFormat('EEE d MMM, h:mm a').format(session.endedAt!.toLocal())}',
+                    if (session.callState != 'unknown')
+                      'Device state: ${session.callState}',
+                    if (session.stateNote != null) session.stateNote!,
+                  ].join('\n'),
+                ),
+                isThreeLine:
+                    session.stateNote != null ||
+                    session.endedAt != null ||
+                    session.callState != 'unknown',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _recordingAssociationsSection() {
+    final uploadedRecordingIds = _remoteCallRecordings
+        .map((item) => item['recording_id'])
+        .whereType<String>()
+        .toSet();
+    final associations =
+        _recordingAssociations.associations.where((item) {
+          if (item.uploadStatus == RecordingUploadStatus.uploaded &&
+              item.remoteRecordingId != null &&
+              uploadedRecordingIds.contains(item.remoteRecordingId)) {
+            return false;
+          }
+          final previouslyMatched =
+              item.status == RecordingAssociationStatus.unavailable &&
+              item.statusBeforeUnavailable ==
+                  RecordingAssociationStatus.matched;
+          final belongsToLead =
+              item.associatedLeadId == widget.leadId &&
+              (item.status == RecordingAssociationStatus.matched ||
+                  previouslyMatched);
+          final needsReview =
+              item.status == RecordingAssociationStatus.pendingConfirmation ||
+              item.status == RecordingAssociationStatus.unmatched ||
+              item.status == RecordingAssociationStatus.duplicate ||
+              item.status == RecordingAssociationStatus.unavailable;
+          return belongsToLead ||
+              (needsReview && item.associatedLeadId == null);
+        }).toList()..sort((left, right) {
+          final leftTime = left.recording.lastModifiedMs ?? left.firstSeenAtMs;
+          final rightTime =
+              right.recording.lastModifiedMs ?? right.firstSeenAtMs;
+          return rightTime.compareTo(leftTime);
+        });
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.audio_file_outlined),
+              title: const Text(
+                'Call Recording',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                _recordingAssociations.folderStatus ??
+                    'Recording folder access has not been checked.',
+              ),
+              trailing: IconButton(
+                tooltip: 'Refresh recordings',
+                onPressed: _recordingAssociations.isScanning
+                    ? null
+                    : () =>
+                          _refreshRecordingAssociations(scheduleRetries: true),
+                icon: _recordingAssociations.isScanning
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+              ),
+            ),
+            if (_recordingError != null ||
+                _recordingAssociations.error != null ||
+                _recordingUploads.error != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _recordingError ??
+                      _recordingAssociations.error ??
+                      _recordingUploads.error ??
+                      'Recording scan failed.',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (_remoteRecordingError != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _remoteRecordingError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (_loadingRemoteRecordings && _remoteCallRecordings.isEmpty)
+              const LinearProgressIndicator(),
+            if (_recordingAssociations.folderAccessible != true)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: OutlinedButton.icon(
+                  onPressed: _openRecordingAccessDiagnostic,
+                  icon: const Icon(Icons.folder_open_outlined),
+                  label: const Text('Select recording folder'),
+                ),
+              ),
+            if (associations.isEmpty && _remoteCallRecordings.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text(
+                  'No recordings are associated with this lead yet. '
+                  'Detection runs while the app is open; use refresh to scan.',
+                ),
+              ),
+            ..._remoteCallRecordings.map(_uploadedRecordingTile),
+            ...associations.map(_recordingAssociationTile),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _adminRecordingSection() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const ListTile(
+              leading: Icon(Icons.audio_file_outlined),
+              title: Text(
+                'Call Recording',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (_remoteRecordingError != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _remoteRecordingError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (_loadingRemoteRecordings && _remoteCallRecordings.isEmpty)
+              const LinearProgressIndicator(),
+            if (_remoteCallRecordings.isEmpty &&
+                !_loadingRemoteRecordings &&
+                _remoteRecordingError == null)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text('No recordings are associated with this lead yet.'),
+              ),
+            ..._remoteCallRecordings.map(_uploadedRecordingTile),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _recordingAssociationTile(RecordingAssociation association) {
+    final recording = association.recording;
+    final modifiedAt = recording.lastModifiedMs == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(
+            recording.lastModifiedMs!,
+          ).toLocal();
+    final metadata = <String>[
+      if (modifiedAt != null)
+        DateFormat('EEE d MMM, h:mm a').format(modifiedAt),
+      if (recording.durationMs != null)
+        _formatRecordingDuration(recording.durationMs!),
+      association.status.label,
+      if (association.status == RecordingAssociationStatus.matched)
+        association.uploadStatus.label,
+      if (association.confidence != null) association.confidence!,
+      if (association.availabilityNote != null) association.availabilityNote!,
+    ].where((value) => value.isNotEmpty).join(' · ');
+    final canAttachSession =
+        association.status == RecordingAssociationStatus.matched &&
+        association.associatedLeadId == widget.leadId &&
+        association.associatedCallSessionId == null;
+    final canConfirm =
+        association.sourceAvailable &&
+        (canAttachSession ||
+            (association.status != RecordingAssociationStatus.matched &&
+                association.status != RecordingAssociationStatus.duplicate &&
+                association.status != RecordingAssociationStatus.unavailable));
+
+    return Column(
+      children: [
+        ListTile(
+          leading: Icon(
+            association.status == RecordingAssociationStatus.matched
+                ? Icons.check_circle_outline
+                : association.status == RecordingAssociationStatus.unavailable
+                ? Icons.warning_amber_outlined
+                : Icons.help_outline,
+          ),
+          title: Text(recording.name ?? 'Audio recording'),
+          subtitle: Text(
+            [
+              if (metadata.isNotEmpty) metadata,
+              if (association.evidence.isNotEmpty)
+                association.evidence.join('; '),
+            ].join('\n'),
+          ),
+          isThreeLine: association.evidence.isNotEmpty,
+        ),
+        if (canConfirm)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => _confirmRecordingAssociation(association),
+              icon: const Icon(Icons.link),
+              label: Text(
+                canAttachSession
+                    ? 'Select call session'
+                    : 'Associate with ${widget.title}',
+              ),
+            ),
+          ),
+        if (association.uploadStatus == RecordingUploadStatus.uploading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: LinearProgressIndicator(
+              value: _recordingUploads.progressFor(recording.id)?.fraction,
+            ),
+          ),
+        if (association.uploadStatus == RecordingUploadStatus.failed)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    association.uploadError ?? 'The recording upload failed.',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _retryRecordingUpload(recording.id),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        if (association.status == RecordingAssociationStatus.matched &&
+            association.uploadStatus == RecordingUploadStatus.waitingForSession)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text('Choose a call session to enable secure upload.'),
+          ),
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  Widget _uploadedRecordingTile(JsonMap recording) {
+    final recordingId = recording['recording_id'] as String;
+    final name = _text(
+      recording['original_filename'],
+      fallback: 'Call recording',
+    );
+    final recordedAt = DateTime.tryParse(
+      '${recording['recorded_at'] ?? recording['uploaded_at'] ?? ''}',
+    );
+    final durationMs = _intValue(recording['duration_ms']);
+    final fileSize = _intValue(recording['file_size_bytes']);
+    final metadata = <String>[
+      if (recordedAt != null)
+        DateFormat('EEE d MMM, h:mm a').format(recordedAt.toLocal()),
+      if (durationMs != null) _formatRecordingDuration(durationMs),
+      if (fileSize != null)
+        '${(fileSize / (1024 * 1024)).toStringAsFixed(1)} MB',
+      'Uploaded',
+    ].join(' · ');
+    final downloading = _downloadingRecordings.contains(recordingId);
+    final progress = _downloadProgress[recordingId];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ListTile(
+          leading: const Icon(Icons.cloud_done_outlined),
+          title: Text(name),
+          subtitle: Text(metadata),
+        ),
+        RecordingPlaybackControls(
+          streamUrl: _callRecordingApi.streamUrl(recordingId),
+        ),
+        if (downloading && progress != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: LinearProgressIndicator(
+              value: progress.totalBytes > 0 ? progress.fraction : null,
+            ),
+          ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: downloading
+                ? null
+                : () => _downloadCallRecording(recording),
+            icon: const Icon(Icons.download_outlined),
+            label: Text(downloading ? 'Downloading…' : 'Download'),
+          ),
+        ),
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  Future<void> _confirmRecordingAssociation(
+    RecordingAssociation association,
+  ) async {
+    const leadOnly = '__lead_only__';
+    final sessions = _callSessions.sessions
+        .where((session) => session.leadId == widget.leadId)
+        .toList();
+    final selectingSession =
+        association.status == RecordingAssociationStatus.matched &&
+        association.associatedLeadId == widget.leadId &&
+        association.associatedCallSessionId == null;
+    String? selected = selectingSession
+        ? sessions.isEmpty
+              ? null
+              : sessions.first.id
+        : leadOnly;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(
+            selectingSession
+                ? 'Select call session'
+                : 'Confirm recording association',
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                RadioGroup<String>(
+                  groupValue: selected,
+                  onChanged: (value) => setDialogState(() => selected = value),
+                  child: Column(
+                    children: [
+                      if (!selectingSession)
+                        RadioListTile<String>(
+                          contentPadding: EdgeInsets.zero,
+                          value: leadOnly,
+                          title: Text('${widget.title} (no call session)'),
+                        ),
+                      if (selectingSession && sessions.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: Text(
+                            'No local call sessions are available for this lead.',
+                          ),
+                        ),
+                      ...sessions.map(
+                        (session) => RadioListTile<String>(
+                          contentPadding: EdgeInsets.zero,
+                          value: session.id,
+                          title: Text(
+                            '${session.status.name} · '
+                            '${DateFormat('EEE d MMM, h:mm a').format(session.initiatedAt.toLocal())}',
+                          ),
+                          subtitle: Text(session.phoneNumber),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: selected == null
+                  ? null
+                  : () => Navigator.pop(context, selected),
+              child: Text(selectingSession ? 'Select' : 'Confirm'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    try {
+      final updated = await _recordingAssociations.confirmAssociation(
+        recordingId: association.recording.id,
+        leadId: widget.leadId,
+        sessions: _callSessions.sessions,
+        callSessionId: choice == leadOnly ? null : choice,
+      );
+      if (!mounted) return;
+      if (updated == RecordingAssociationStatus.duplicate) {
+        _showError(context, 'This recording is already associated.');
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Recording association saved locally.')),
+        );
+        if (choice != leadOnly) {
+          _startRecordingUpload(association.recording.id);
+        }
+      }
+    } catch (error) {
+      if (mounted) _showError(context, error);
+    }
+  }
+}
+
+String _formatRecordingDuration(int durationMs) {
+  final totalSeconds = durationMs ~/ 1000;
+  final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+  final minutes = ((totalSeconds ~/ 60) % 60).toString().padLeft(2, '0');
+  final hours = totalSeconds ~/ 3600;
+  return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
 }
 
 class _LeadSettingsForm extends StatefulWidget {

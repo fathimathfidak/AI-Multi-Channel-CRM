@@ -10,6 +10,7 @@ import {
   TimestampMetadata,
   toISTDateTimeLocal,
 } from "../../../../lib/dateTime";
+import CallLeadAction from "../../../components/CallLeadAction";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 type Lead = {
@@ -288,7 +289,13 @@ export default function SalesLeadDetails() {
   return (
     <main className="lead-detail-page">
       <button className="lead-detail-back" type="button" onClick={() => router.push("/sales-person/leads")}>← Back to Leads</button>
-      <header className="lead-detail-header"><p className="lead-detail-kicker">Lead Details</p><h1>{lead.name || "Unnamed lead"}</h1></header>
+      <header className="lead-detail-header">
+        <p className="lead-detail-kicker">Lead Details</p>
+        <div className="lead-detail-title">
+          <h1>{lead.name || "Unnamed lead"}</h1>
+          <CallLeadAction phone={lead.phone} leadName={lead.name} />
+        </div>
+      </header>
       <div className="lead-detail-tabs" role="tablist">
         {["summary", "follow-ups", "settings"].map((item) => <button key={item} type="button" role="tab" aria-selected={tab === item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{item === "follow-ups" ? "Follow-ups" : item[0].toUpperCase() + item.slice(1)}</button>)}
       </div>

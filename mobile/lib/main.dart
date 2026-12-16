@@ -1,7 +1,12 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'crm_screens.dart';
+import 'recording_access_client.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -64,6 +69,7 @@ class SessionGate extends StatefulWidget {
 
 class _SessionGateState extends State<SessionGate> {
   late Future<Map<String, dynamic>?> _session;
+  bool _showRecordingFolderSetupOnEntry = false;
 
   @override
   void initState() {
@@ -89,6 +95,7 @@ class _SessionGateState extends State<SessionGate> {
   void _signedIn(Map<String, dynamic> user) {
     setState(() {
       _session = Future.value(user);
+      _showRecordingFolderSetupOnEntry = true;
     });
   }
 
@@ -136,7 +143,11 @@ class _SessionGateState extends State<SessionGate> {
         final role = user['user_type_id'] is num
             ? (user['user_type_id'] as num).toInt()
             : -1;
-        return CrmHome(user: user, role: role);
+        return CrmHome(
+          user: user,
+          role: role,
+          showRecordingFolderSetupOnEntry: _showRecordingFolderSetupOnEntry,
+        );
       },
     );
   }
@@ -325,10 +336,16 @@ class _LoginScreenState extends State<LoginScreen> {
 }
 
 class CrmHome extends StatefulWidget {
-  const CrmHome({required this.user, required this.role, super.key});
+  const CrmHome({
+    required this.user,
+    required this.role,
+    this.showRecordingFolderSetupOnEntry = false,
+    super.key,
+  });
 
   final Map<String, dynamic> user;
   final int role;
+  final bool showRecordingFolderSetupOnEntry;
 
   @override
   State<CrmHome> createState() => _CrmHomeState();
@@ -337,6 +354,17 @@ class CrmHome extends StatefulWidget {
 class _CrmHomeState extends State<CrmHome> {
   int _tab = 0;
   ModuleDefinition? _selectedModule;
+  bool _recordingFolderSetupDialogOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.showRecordingFolderSetupOnEntry) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_maybeShowRecordingFolderSetup());
+      });
+    }
+  }
 
   String get _roleName => switch (widget.role) {
     1 => 'Administrator',
@@ -354,7 +382,10 @@ class _CrmHomeState extends State<CrmHome> {
     if (widget.role == 2)
       TeamScreen(role: widget.role)
     else
-      LeadsScreen(role: widget.role),
+      LeadsScreen(
+        role: widget.role,
+        userId: (widget.user['user_id'] as num).toInt(),
+      ),
     TasksScreen(role: widget.role),
     if (_selectedModule case final module?)
       ModuleScreen(
@@ -395,6 +426,120 @@ class _CrmHomeState extends State<CrmHome> {
     return _availableModules
         .where((module) => included.contains(module.title))
         .toList();
+  }
+
+  Future<void> _maybeShowRecordingFolderSetup() async {
+    if (_recordingFolderSetupDialogOpen ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        (widget.role != 1 && widget.role != 3)) {
+      return;
+    }
+    final userId = widget.user['user_id'];
+    if (userId is! num || userId < 1) return;
+    final setup = RecordingFolderSetup(
+      roleId: widget.role,
+      userId: userId.toInt(),
+    );
+    _recordingFolderSetupDialogOpen = true;
+    try {
+      var isComplete = false;
+      String? initialError;
+      try {
+        isComplete = await setup.isComplete();
+      } catch (error) {
+        initialError = '$error';
+      }
+      if (!mounted || isComplete) return;
+
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) {
+          var busy = false;
+          var error = initialError;
+          return StatefulBuilder(
+            builder: (context, setDialogState) => AlertDialog(
+              title: const Text('Select Recording Folder'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Choose the folder where your phone saves call recordings. '
+                    'You can do this later from Leads.',
+                  ),
+                  if (error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: busy
+                      ? null
+                      : () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Do It Later'),
+                ),
+                FilledButton.icon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            busy = true;
+                            error = null;
+                          });
+                          try {
+                            final saved = await setup.selectAndSave();
+                            if (!dialogContext.mounted) return;
+                            if (saved) {
+                              Navigator.of(dialogContext).pop();
+                            } else {
+                              setDialogState(() {
+                                busy = false;
+                                error =
+                                    'Folder selection was cancelled. Select a folder or choose Do It Later.';
+                              });
+                            }
+                          } catch (exception) {
+                            if (dialogContext.mounted) {
+                              setDialogState(() {
+                                busy = false;
+                                error = '$exception';
+                              });
+                            }
+                          }
+                        },
+                  icon: busy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.folder_open_outlined),
+                  label: const Text('Select Recording Folder'),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    } finally {
+      _recordingFolderSetupDialogOpen = false;
+    }
+  }
+
+  void _selectDestination(int index) {
+    setState(() {
+      _selectedModule = null;
+      _tab = index;
+    });
+    if (index == 1) unawaited(_maybeShowRecordingFolderSetup());
   }
 
   Widget _sidebarSection(
@@ -704,10 +849,7 @@ class _CrmHomeState extends State<CrmHome> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
         destinations: _destinations,
-        onDestinationSelected: (index) => setState(() {
-          _selectedModule = null;
-          _tab = index;
-        }),
+        onDestinationSelected: _selectDestination,
       ),
       drawer: _navigationDrawer(context, name),
     );

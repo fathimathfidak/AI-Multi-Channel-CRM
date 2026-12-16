@@ -109,6 +109,11 @@ void main() {
           const MaterialApp(home: Scaffold(body: LeadsScreen(role: 1))),
         );
         await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('matching-lead-count')),
+          findsOneWidget,
+        );
+        expect(find.text('51 matching leads'), findsOneWidget);
         await tester.tap(find.text('Filters'));
         await tester.pumpAndSettle();
 
@@ -142,6 +147,7 @@ void main() {
         expect(queries.last['page'], '1');
         expect(find.text('Search: pat@example.com'), findsOneWidget);
         expect(find.text('Assignment: Nora Sales'), findsOneWidget);
+        expect(find.text('51 matching leads'), findsOneWidget);
 
         final nextPage = find.byTooltip('Next page');
         expect(nextPage, findsOneWidget);
@@ -167,64 +173,65 @@ void main() {
     },
   );
 
-  testWidgets('Admin assignment and date filters use backend query parameters', (
-    tester,
-  ) async {
-    final queries = <Map<String, String>>[];
-    final client = MockClient((request) async {
-      if (request.method == 'GET' &&
-          request.url.path == '/admin/lead-options') {
-        return _json(_options());
-      }
-      if (request.method == 'GET' && request.url.path == '/admin/leads') {
-        queries.add(request.url.queryParameters);
-        return _json(_listResponse(request.url));
-      }
-      return _json({'detail': 'Unexpected request'}, status: 404);
-    });
+  testWidgets(
+    'Admin assignment and date filters use backend query parameters',
+    (tester) async {
+      final queries = <Map<String, String>>[];
+      final client = MockClient((request) async {
+        if (request.method == 'GET' &&
+            request.url.path == '/admin/lead-options') {
+          return _json(_options());
+        }
+        if (request.method == 'GET' && request.url.path == '/admin/leads') {
+          queries.add(request.url.queryParameters);
+          return _json(_listResponse(request.url));
+        }
+        return _json({'detail': 'Unexpected request'}, status: 404);
+      });
 
-    await http.runWithClient(() async {
-      await tester.pumpWidget(
-        const MaterialApp(home: Scaffold(body: LeadsScreen(role: 1))),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Filters'));
-      await tester.pumpAndSettle();
+      await http.runWithClient(() async {
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: LeadsScreen(role: 1))),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Filters'));
+        await tester.pumpAndSettle();
 
-      final assignment = find.byType(DropdownButtonFormField<String>).at(2);
-      await tester.tap(assignment);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Unassigned').last);
-      await tester.pumpAndSettle();
-      expect(queries.last['assignment_status'], 'unassigned');
-      expect(queries.last.containsKey('salesperson_id'), isFalse);
+        final assignment = find.byType(DropdownButtonFormField<String>).at(2);
+        await tester.tap(assignment);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Unassigned').last);
+        await tester.pumpAndSettle();
+        expect(queries.last['assignment_status'], 'unassigned');
+        expect(queries.last.containsKey('salesperson_id'), isFalse);
 
-      await tester.tap(assignment);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Assigned').last);
-      await tester.pumpAndSettle();
-      expect(queries.last['assignment_status'], 'assigned');
+        await tester.tap(assignment);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Assigned').last);
+        await tester.pumpAndSettle();
+        expect(queries.last['assignment_status'], 'assigned');
 
-      final now = DateTime.now();
-      final today =
-          '${now.year}-${now.month.toString().padLeft(2, '0')}-'
-          '${now.day.toString().padLeft(2, '0')}';
-      await tester.tap(find.text('From date'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('OK'));
-      await tester.pumpAndSettle();
-      expect(queries.last['from_date'], today);
-      expect(queries.last['assignment_status'], 'assigned');
+        final now = DateTime.now();
+        final today =
+            '${now.year}-${now.month.toString().padLeft(2, '0')}-'
+            '${now.day.toString().padLeft(2, '0')}';
+        await tester.tap(find.text('From date'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('OK'));
+        await tester.pumpAndSettle();
+        expect(queries.last['from_date'], today);
+        expect(queries.last['assignment_status'], 'assigned');
 
-      await tester.tap(find.text('To date'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('OK'));
-      await tester.pumpAndSettle();
-      expect(queries.last['from_date'], today);
-      expect(queries.last['to_date'], today);
-      expect(queries.last['assignment_status'], 'assigned');
-    }, () => client);
-  });
+        await tester.tap(find.text('To date'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('OK'));
+        await tester.pumpAndSettle();
+        expect(queries.last['from_date'], today);
+        expect(queries.last['to_date'], today);
+        expect(queries.last['assignment_status'], 'assigned');
+      }, () => client);
+    },
+  );
 
   testWidgets('Admin Add Lead validates and submits all web form fields', (
     tester,

@@ -532,6 +532,7 @@ export default function AdminLeads() {
     || toDate
     || assignmentFilter !== "all",
   );
+  const countIsUpdating = isLoading || searchInput.trim() !== search;
 
   return (
     <>
@@ -542,7 +543,15 @@ export default function AdminLeads() {
             <h1>Leads</h1>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
-            {result && <p className="lead-count">{result.total_count} {result.total_count === 1 ? "lead" : "leads"}</p>}
+            <p className="lead-count" aria-live="polite">
+              {countIsUpdating
+                ? "Updating count…"
+                : error
+                  ? "Count unavailable"
+                  : result
+                    ? `${result.total_count} matching ${result.total_count === 1 ? "lead" : "leads"}`
+                    : "Count unavailable"}
+            </p>
             <button className="submit-button" type="button" onClick={openCreateForm}>+ Add Lead</button>
           </div>
         </div>

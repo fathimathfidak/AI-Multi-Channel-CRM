@@ -26,7 +26,11 @@ const lead = {
   assigned_to_name: "Jamie Smith",
 };
 
-async function installAdminApi(page: Page, assignmentFails = false) {
+async function installAdminApi(
+  page: Page,
+  assignmentFails = false,
+  phone: string | null = lead.phone,
+) {
   const leadSaves: Record<string, unknown>[] = [];
   const assignmentSaves: Record<string, unknown>[] = [];
   await page.addInitScript(() => {
@@ -47,7 +51,7 @@ async function installAdminApi(page: Page, assignmentFails = false) {
     if (url.pathname === "/admin/leads/501/details" && request.method() === "GET") {
       return route.fulfill({
         headers: corsHeaders,
-        json: { lead: { ...lead }, followups: [] },
+        json: { lead: { ...lead, phone }, followups: [] },
       });
     }
     if (url.pathname === "/admin/lead-options") {
@@ -78,7 +82,10 @@ async function installAdminApi(page: Page, assignmentFails = false) {
   return { leadSaves, assignmentSaves };
 }
 
-async function installSalespersonApi(page: Page) {
+async function installSalespersonApi(
+  page: Page,
+  phone: string | null = lead.phone,
+) {
   const leadSaves: Record<string, unknown>[] = [];
   const assignmentSaves: Record<string, unknown>[] = [];
   await page.addInitScript(() => {
@@ -106,7 +113,7 @@ async function installSalespersonApi(page: Page) {
       const { assigned_to_salesperson_id: _assignment, assigned_to_name: _name, ...salespersonLead } = lead;
       return route.fulfill({
         headers: corsHeaders,
-        json: { lead: salespersonLead, followups: [] },
+        json: { lead: { ...salespersonLead, phone }, followups: [] },
       });
     }
     if (url.pathname === "/staff/sales-person/lead-options") {
@@ -130,6 +137,35 @@ async function installSalespersonApi(page: Page) {
   });
   return { leadSaves, assignmentSaves };
 }
+
+test("Admin lead details link a valid phone number to the native dialer", async ({ page }) => {
+  await installAdminApi(page);
+  await page.goto("/admin/leads/501", { waitUntil: "domcontentloaded" });
+
+  await expect(page.getByRole("link", { name: "Call Jamie Smith" })).toHaveAttribute(
+    "href",
+    "tel:+15550000001",
+  );
+});
+
+test("Salesperson lead details link a valid phone number to the native dialer", async ({ page }) => {
+  await installSalespersonApi(page);
+  await page.goto("/sales-person/leads/501", { waitUntil: "domcontentloaded" });
+
+  await expect(page.getByRole("link", { name: "Call Jamie Smith" })).toHaveAttribute(
+    "href",
+    "tel:+15550000001",
+  );
+});
+
+test("Lead details disable the call action for an invalid phone number", async ({ page }) => {
+  await installAdminApi(page, false, "555-CALL-NOW");
+  await page.goto("/admin/leads/501", { waitUntil: "domcontentloaded" });
+
+  await expect(
+    page.getByRole("button", { name: "Call Jamie Smith (unavailable)" }),
+  ).toBeDisabled();
+});
 
 test("Admin settings save lead and changed assignment together; cancel and unchanged assignment are safe", async ({ page }) => {
   const { leadSaves, assignmentSaves } = await installAdminApi(page);

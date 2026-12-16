@@ -80,6 +80,7 @@ export default function SalesPersonLeads() {
   const [priorities, setPriorities] = useState<LookupOption[]>([]);
   const [optionsError, setOptionsError] = useState("");
   const [error, setError] = useState("");
+  const [isLoading, setIsLoading] = useState(true);
   const [viewingMessage, setViewingMessage] = useState<
     Pick<Lead, "lead_id" | "name" | "message"> | null
   >(null);
@@ -142,6 +143,7 @@ export default function SalesPersonLeads() {
 
   useEffect(() => {
     let cancelled = false;
+    setIsLoading(true);
     setError("");
     const query = buildSalesPersonLeadsQuery(
       page,
@@ -164,6 +166,9 @@ export default function SalesPersonLeads() {
           setData(null);
           setError("Your leads could not be loaded.");
         }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
       });
     return () => {
       cancelled = true;
@@ -183,6 +188,7 @@ export default function SalesPersonLeads() {
   const hasActiveFilters = Boolean(
     searchInput.trim() || marketSourceId || priorityId || fromDate || toDate,
   );
+  const countIsUpdating = isLoading || searchInput.trim() !== search;
 
   if (data === null && !error) return <main className="staff-loading">Loading leads...</main>;
 
@@ -192,6 +198,15 @@ export default function SalesPersonLeads() {
         <div>
           <span className="staff-kicker">Personal pipeline</span>
           <h2>My Leads</h2>
+          <p aria-live="polite">
+            {countIsUpdating
+              ? "Updating count…"
+              : error
+                ? "Count unavailable"
+                : data
+                  ? `${data.total_count} matching ${data.total_count === 1 ? "lead" : "leads"}`
+                  : "Count unavailable"}
+          </p>
           <p>Only leads actively assigned to your Sales Person account are shown.</p>
         </div>
       </div>

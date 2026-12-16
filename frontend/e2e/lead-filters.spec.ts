@@ -8,12 +8,16 @@ const corsHeaders = {
   "access-control-allow-headers": "Authorization, Content-Type",
 };
 
-function leadsPayload(page: number, leads: Record<string, unknown>[] = []) {
+function leadsPayload(
+  page: number,
+  leads: Record<string, unknown>[] = [],
+  totalCount = 51,
+) {
   return {
     leads,
     current_page: page,
     page_size: 50,
-    total_count: 51,
+    total_count: totalCount,
     total_pages: 2,
     has_next: page < 2,
     has_previous: page > 1,
@@ -23,6 +27,7 @@ function leadsPayload(page: number, leads: Record<string, unknown>[] = []) {
 function queryMatches(
   query: Record<string, string>,
   page: string,
+  salespersonId?: string,
 ) {
   return query.page === page
     && query.page_size === "50"
@@ -30,7 +35,8 @@ function queryMatches(
     && query.market_source_id === "5"
     && query.priority_id === "2"
     && query.from_date === "2026-09-01"
-    && query.to_date === "2026-09-30";
+    && query.to_date === "2026-09-30"
+    && (salespersonId === undefined || query.salesperson_id === salespersonId);
 }
 
 async function filterControlBox(locator: Locator) {
@@ -187,7 +193,7 @@ test("Admin lead filters combine, paginate, and clear", async ({ page }) => {
             created_at: "2026-09-13T12:00:00",
             updated_at: "2026-09-13T12:00:00",
           },
-        ]),
+        ], queryMatches(query, query.page, "22") ? 7 : 51),
       });
     }
     return route.fulfill({ headers: corsHeaders, json: {} });
@@ -196,6 +202,7 @@ test("Admin lead filters combine, paginate, and clear", async ({ page }) => {
   await page.goto("/admin/leads", { waitUntil: "domcontentloaded" });
   const searchInput = page.getByLabel("Search leads");
   await expect(searchInput).toBeVisible();
+  await expect(page.getByText("51 matching leads")).toBeVisible();
   await expect(
     page.getByLabel("Lead source").locator('option[value="5"]'),
   ).toHaveCount(1);
@@ -384,10 +391,11 @@ test("Admin lead filters combine, paginate, and clear", async ({ page }) => {
   await page.getByLabel("To date").fill("2026-09-30");
   await page.getByLabel("Assignment").selectOption("salesperson:22");
 
-  await expect.poll(() => leadQueries.some((query) => queryMatches(query, "1")))
+  await expect.poll(() => leadQueries.some((query) => queryMatches(query, "1", "22")))
     .toBe(true);
+  await expect(page.getByText("7 matching leads")).toBeVisible();
   await page.getByRole("button", { name: "Next" }).click();
-  await expect.poll(() => leadQueries.some((query) => queryMatches(query, "2")))
+  await expect.poll(() => leadQueries.some((query) => queryMatches(query, "2", "22")))
     .toBe(true);
 
   await page.getByRole("button", { name: "Clear filters" }).click();
@@ -402,6 +410,7 @@ test("Admin lead filters combine, paginate, and clear", async ({ page }) => {
     && !query.assignment_status
     && !query.salesperson_id
   ))).toBe(true);
+  await expect(page.getByText("51 matching leads")).toBeVisible();
 });
 
 test("Salesperson lead filters combine, paginate, and clear", async ({ page }) => {
@@ -507,7 +516,7 @@ test("Salesperson lead filters combine, paginate, and clear", async ({ page }) =
             created_at: "2026-09-14T12:00:00",
             updated_at: "2026-09-14T12:00:00",
           },
-        ]),
+        ], queryMatches(query, query.page) ? 7 : 51),
       });
     }
     return route.fulfill({ headers: corsHeaders, json: {} });
@@ -516,6 +525,7 @@ test("Salesperson lead filters combine, paginate, and clear", async ({ page }) =
   await page.goto("/sales-person/leads", { waitUntil: "domcontentloaded" });
   const searchInput = page.getByLabel("Search leads");
   await expect(searchInput).toBeVisible();
+  await expect(page.getByText("51 matching leads")).toBeVisible();
   await expect(
     page.getByLabel("Lead source").locator('option[value="5"]'),
   ).toHaveCount(1);
@@ -535,6 +545,7 @@ test("Salesperson lead filters combine, paginate, and clear", async ({ page }) =
 
   await expect.poll(() => leadQueries.some((query) => queryMatches(query, "1")))
     .toBe(true);
+  await expect(page.getByText("7 matching leads")).toBeVisible();
   await page.getByRole("button", { name: "Next" }).click();
   await expect.poll(() => leadQueries.some((query) => queryMatches(query, "2")))
     .toBe(true);
@@ -549,6 +560,7 @@ test("Salesperson lead filters combine, paginate, and clear", async ({ page }) =
     && !query.from_date
     && !query.to_date
   ))).toBe(true);
+  await expect(page.getByText("51 matching leads")).toBeVisible();
 
   const table = page.locator(".staff-leads-table");
   await expect(table.getByRole("columnheader")).toHaveCount(7);

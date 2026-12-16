@@ -11,6 +11,39 @@ FLUTTER_WEB_ORIGINS = (
     "http://127.0.0.1:62153",
     "http://localhost:52222",
 )
+LAN_FRONTEND_ORIGIN = "http://192.168.7.79:3000"
+
+
+def test_lan_frontend_preflight_allows_login_with_credentials_and_required_headers():
+    response = TestClient(main.app).options(
+        "/auth/login",
+        headers={
+            "Origin": LAN_FRONTEND_ORIGIN,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == LAN_FRONTEND_ORIGIN
+    assert response.headers["access-control-allow-credentials"] == "true"
+    assert "POST" in response.headers["access-control-allow-methods"]
+    allowed_headers = response.headers["access-control-allow-headers"].lower()
+    assert "authorization" in allowed_headers
+    assert "content-type" in allowed_headers
+
+
+def test_lan_origin_is_added_without_dropping_configured_origins(monkeypatch):
+    monkeypatch.setenv(
+        "BACKEND_CORS_ORIGINS",
+        "http://localhost:3000,http://localhost:3001",
+    )
+
+    assert cors_origins() == [
+        "http://localhost:3000",
+        "http://localhost:3001",
+        LAN_FRONTEND_ORIGIN,
+    ]
 
 
 @pytest.mark.parametrize("origin", FLUTTER_WEB_ORIGINS)
